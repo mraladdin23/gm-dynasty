@@ -525,12 +525,19 @@ const DLRSalaryCap = (() => {
     const sm   = salaryMap[team.username] || {};
     const irSet = new Set(team.reserve);
     const txSet = new Set(team.taxi);
+    const irPct = (_settings.irCapPct   ?? DEFAULT_SETTINGS.irCapPct)   / 100;
+    const txPct = (_settings.taxiCapPct ?? DEFAULT_SETTINGS.taxiCapPct) / 100;
     let spent = 0;
-    [...team.players, ...team.reserve, ...team.taxi].forEach(pid => {
+    // Deduplicate — Sleeper's roster.players already includes every reserve
+    // and taxi player, so without the Set each IR/taxi player was counted
+    // twice (e.g. IR at 75% became 150%). MFL rosters don't overlap, so the
+    // Set is a no-op there.
+    const allPids = new Set([...(team.players||[]), ...(team.reserve||[]), ...(team.taxi||[])]);
+    allPids.forEach(pid => {
       const entry = sm[pid] || {};
       const sal   = entry.salary || 0;
-      if (irSet.has(pid))      spent += sal * (_settings.irCapPct   / 100);
-      else if (txSet.has(pid)) spent += sal * (_settings.taxiCapPct / 100);
+      if (irSet.has(pid))      spent += sal * irPct;
+      else if (txSet.has(pid)) spent += sal * txPct;
       else                     spent += sal;
     });
     return Math.round(spent);
@@ -832,14 +839,23 @@ const DLRSalaryCap = (() => {
     const posColors = { QB:"#b89ffe", RB:"#18e07a", WR:"#00d4ff", TE:"#ffc94d", K:"#f97316", OTHER:"#6b7280" };
     const cap = _settings.cap || 0;
 
+    const irPct = (_settings.irCapPct   ?? DEFAULT_SETTINGS.irCapPct)   / 100;
+    const txPct = (_settings.taxiCapPct ?? DEFAULT_SETTINGS.taxiCapPct) / 100;
+
     const teams = [..._rosterData].map(t => {
       const sm  = salaryMap[t.username] || {};
+      const irSet = new Set(t.reserve || []);
+      const txSet = new Set(t.taxi    || []);
       const seen = new Set();
       const byPos = {};
       POS.forEach(p => { byPos[p] = 0; });
       [...(t.players||[]),...(t.reserve||[]),...(t.taxi||[])].forEach(pid => {
         if (seen.has(pid)) return; seen.add(pid);
-        const sal = sm[pid]?.salary || 0;
+        const rawSal = sm[pid]?.salary || 0;
+        // Same IR/taxi discount as Overview and _calcCapSpent
+        const sal = irSet.has(pid) ? rawSal * irPct
+                  : txSet.has(pid) ? rawSal * txPct
+                  : rawSal;
         const pos = _playerPos(pid);
         const grp = ["QB","RB","WR","TE","K"].includes(pos) ? pos : "OTHER";
         byPos[grp] += sal;
