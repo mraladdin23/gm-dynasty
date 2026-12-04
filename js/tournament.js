@@ -396,9 +396,16 @@ const DLRTournament = (() => {
       const promises = [];
       for (const [tid, t] of Object.entries(_tournaments)) {
         const node = pub[tid];
-        // Re-publish if playoffMode or createdBy is missing from the public node
+        if (t?.meta?.isPrivate) continue;
+        // Re-publish if playoffMode or createdBy is missing from the public node.
+        // _tournaments here holds slim tournamentIndex stubs (no standingsCache,
+        // finalRankings, bio, participants…), so publishing from them wiped the
+        // public page. Always do a full read of the real tournament first.
         if (!node || !node.playoffMode || !node.createdBy) {
-          promises.push(_writePublicSummary(tid, t));
+          promises.push((async () => {
+            const full = (await _tRef(tid).once("value")).val();
+            if (full?.meta) await _writePublicSummary(tid, full);
+          })());
         }
       }
       if (promises.length) {
@@ -435,6 +442,12 @@ const DLRTournament = (() => {
         });
 
         if (matched) {
+          // Guard: if the full tournament was deleted but its index entry
+          // lingered, writing meta/discoveredBy here would resurrect a stub
+          // gmd/tournaments/{tid} node that then shows up in the DB but
+          // fails to open. Only write when the real tournament still exists.
+          const nameSnap = await GMD.child(`tournaments/${tid}/meta/name`).once("value");
+          if (!nameSnap.exists()) continue;
           updates[`tournaments/${tid}/meta/discoveredBy/${username}`] = true;
           updates[`tournamentIndex/${tid}/meta/discoveredBy/${username}`] = true;
           matchedTids.push(tid);
@@ -1733,6 +1746,9 @@ const DLRTournament = (() => {
       try {
         await _tRef(tid).remove();
         await GMD.child("publicTournaments/" + tid).remove();
+        // Landing list / notif monitor / discovery all read the slim index,
+        // so it must be removed too or the tournament lingers as a ghost row.
+        await _tIndexRef(tid).remove();
         showToast("Tournament deleted");
         delete _tournaments[tid];
         _activeTournamentId = null;
@@ -24413,8 +24429,20 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
     }
   }
 
+  // True if t is a slim tournamentIndex stub rather than the full tournament.
+  function _isIndexStub(t) {
+    const sc = t?.standingsCache;
+    if (sc && sc._has === true && Object.keys(sc).length === 1) return true;
+    const regs = Object.keys(t?.registrations || {});
+    return regs.length > 0 && regs.every(k => /^r\d+$/.test(k) && t.registrations[k] === true);
+  }
+
   async function _writePublicSummary(tid, t) {
     try {
+      if (!t || _isIndexStub(t)) {
+        console.warn(`[Tournament] _writePublicSummary skipped for ${tid}: got index stub, not full tournament data`);
+        return;
+      }
       const meta  = t.meta || {};
       // Respect private flag — remove from public listing rather than writing
       if (meta.isPrivate) {
@@ -24525,7 +24553,20 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
         summaryOverride: meta.summaryOverride || null,
       };
 
+      // Merge playoff config per year/field instead of replacing the whole
+      // playoffs subtree — a top-level "playoffs" key in update() overwrote
+      // the rich snapshots written by the 📢 Publish buttons, so any admin
+      // edit that re-published the summary erased public results.
+      const poConfig = summary.playoffs || {};
+      delete summary.playoffs;
       await GMD.child("publicTournaments/" + tid).update(summary);
+      const poUpd = {};
+      Object.entries(poConfig).forEach(([yr, entry]) => {
+        // finalRankings is safe to include: Publish writes the same array to
+        // both the snapshot and tournaments/{tid}/playoffs/{yr}/finalRankings.
+        Object.entries(entry).forEach(([k, v]) => { poUpd[`${yr}/${k}`] = v; });
+      });
+      if (Object.keys(poUpd).length) await GMD.child(`publicTournaments/${tid}/playoffs`).update(poUpd);
       _writeTournamentIndex(tid, t).catch(() => {});
 
       // Surgical per-year writes: only touch the specific sub-keys we own,
@@ -25284,6 +25325,41 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
     return { readMs, kb, mb, totalLeagues, draftCoverage: draftKeys.length, cacheAge };
   }
 
+  // ── Recovery: re-sync public site from private data ─────
+  // Run from the browser console as admin:
+  //   DLRTournament.republishAllPublic()          // every non-private tournament
+  //   DLRTournament.republishAllPublic("tid123")  // just one
+  // Rebuilds publicTournaments/{tid} (summary, standings, playoff config,
+  // finalRankings, rules, ADP) from gmd/tournaments/{tid}. Reads each full
+  // tournament one at a time (20-50MB each), so it is slow on purpose.
+  // Mode-specific snapshots written only by the 📢 Publish buttons (bracket
+  // detail, Chopped divisions, World Cup views) can't be rebuilt headlessly —
+  // the log lists every tournament/year that needs a Publish click.
+  async function republishAllPublic(onlyTid) {
+    const idx  = (await GMD.child("tournamentIndex").once("value")).val() || {};
+    const tids = onlyTid ? [onlyTid] : Object.keys(idx);
+    const needsPublishClick = [];
+    let done = 0, skipped = 0;
+    for (const tid of tids) {
+      const t = (await _tRef(tid).once("value")).val();
+      if (!t?.meta?.name) { skipped++; console.log(`  – ${tid}: no tournament data, skipped`); continue; }
+      if (t.meta.isPrivate) { skipped++; console.log(`  – ${t.meta.name}: private, skipped`); continue; }
+      await _writePublicSummary(tid, t);
+      try { await _writePublicADP(tid); } catch(_) {}
+      Object.entries(t.playoffs || {}).forEach(([yr, po]) => {
+        if (/^\d{4}$/.test(yr) && po?.published) needsPublishClick.push(`${t.meta.name} — ${yr} (${po.mode || "?"})`);
+      });
+      done++;
+      console.log(`  ✓ ${t.meta.name} (${done}/${tids.length})`);
+    }
+    console.log(`[Tournament] Republished ${done} tournament(s), skipped ${skipped}.`);
+    if (needsPublishClick.length) {
+      console.log("[Tournament] Open each of these and click 📢 Publish on the Playoffs tab to restore full playoff views:");
+      needsPublishClick.forEach(s => console.log("   • " + s));
+    }
+    return { republished: done, skipped, needsPublishClick };
+  }
+
   // ── One-time migration: backfill gmd/tournamentIndex ───
   // Run once from the browser console after deploy: DLRTournament.rebuildTournamentIndex()
   // Reads the full tournaments tree ONE time (accepted one-off cost) and
@@ -25302,7 +25378,43 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
       done++;
     }
     console.log(`[Tournament] Rebuilt index for ${done}/${tids.length} tournament(s) ✓`);
-    return { rebuilt: done, total: tids.length };
+    const pruned = await pruneOrphanedTournaments();
+    return { rebuilt: done, total: tids.length, pruned };
+  }
+
+  // ── Cleanup: remove index/public entries whose tournament is gone ──
+  // Run from the browser console: DLRTournament.pruneOrphanedTournaments()
+  // Catches tournaments deleted directly in the Firebase console (which only
+  // removes gmd/tournaments/{tid}) or by older builds of the delete button.
+  // Reads only the index + public nodes and each tid's small meta node,
+  // never the full tournament tree.
+  async function pruneOrphanedTournaments() {
+    const [idxSnap, pubSnap] = await Promise.all([
+      GMD.child("tournamentIndex").once("value"),
+      GMD.child("publicTournaments").once("value")
+    ]);
+    const candidates = new Set([
+      ...Object.keys(idxSnap.val() || {}),
+      ...Object.keys(pubSnap.val() || {})
+    ]);
+    const updates = {};
+    for (const tid of candidates) {
+      // Check meta/name rather than meta: auto-discovery used to recreate a
+      // stub tournaments/{tid}/meta/discoveredBy after deletion, so meta can
+      // exist on a tournament that is otherwise gone. Stubs get removed too.
+      const nameSnap = await GMD.child(`tournaments/${tid}/meta/name`).once("value");
+      if (!nameSnap.exists()) {
+        const createdSnap = await GMD.child(`tournaments/${tid}/meta/createdBy`).once("value");
+        if (createdSnap.exists()) continue; // real tournament that just has no name
+        updates[`tournaments/${tid}`]       = null;
+        updates[`tournamentIndex/${tid}`]   = null;
+        updates[`publicTournaments/${tid}`] = null;
+      }
+    }
+    const removed = Object.keys(updates).filter(k => k.startsWith("tournamentIndex/")).map(k => k.split("/")[1]);
+    if (removed.length) await GMD.update(updates);
+    console.log(`[Tournament] Pruned ${removed.length} orphaned tournament(s):`, removed);
+    return removed;
   }
 
   return {
@@ -25320,6 +25432,8 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
     diagnoseDivisionJoin,
     diagPerf,
     rebuildTournamentIndex,
+    pruneOrphanedTournaments,
+    republishAllPublic,
     getTournamentName: (tid) => _tournaments[tid]?.meta?.name || null,
   };
 
