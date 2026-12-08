@@ -20283,6 +20283,29 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
           ? `Score = week × ${100-blendWeight}% + ${historyLabel} × ${blendWeight}%`
           : `Score = week pts + ${historyLabel} × ${blendWeight}%`;
 
+      // Future round whose earlier round isn't finished: show the same
+      // "⏳ isn't final yet" card the other playoff modes use, right away,
+      // instead of a loading line under an empty table.
+      {
+        const locks0 = po.pointsRounds?.eliminations || {};
+        const waitOn = Array.from({ length: roundIdx }, (_, ri) => ri)
+          .find(ri => !(locks0[ri] && Object.keys(locks0[ri]).length));
+        if (waitOn != null) {
+          return `
+            <div class="trn-po-round-card ${isFinal?"trn-po-round-card--final":""}" style="margin-bottom:var(--space-3)">
+              <div class="trn-po-round-header">
+                <span>${isFinal?"🏆 Championship":`Round ${roundIdx+1}`}</span>
+                ${weekNum?`<span class="trn-po-week-tag">${wpr > 1 ? `Weeks ${weekNum}–${weekNum+wpr-1}` : `Week ${weekNum}`}</span>`:""}
+              </div>
+            </div>
+            <div class="trn-empty">
+              <div class="trn-empty-icon">⏳</div>
+              <div class="trn-empty-title">Round ${waitOn + 1} isn't complete yet</div>
+              <div class="trn-empty-sub">${isFinal ? "The championship field" : `Round ${roundIdx + 1}'s field`} is set once every Round ${waitOn + 1} game is final. Check back after Week ${(() => { let w = po.startWeek || 0; for (let i = 0; i <= waitOn; i++) w += (rounds[i].weeksPerRound || 1); return w - 1; })()}.</div>
+            </div>`;
+        }
+      }
+
       const tableId  = `trn-po-round-table-${roundIdx}`;
       const loaderId = `trn-po-round-loader-${roundIdx}`;
       // trn-po-col-wk/avg/blend classes only hide on mobile when blend IS active
@@ -20340,6 +20363,11 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
       // Wrapped as a named function (not an IIFE) so a live round can re-run
       // it on a timer with fresh scores — see the refresh scheduler at the end.
       const _loadRound = async () => {
+        // Let the caller insert the shell into the page first. _loadRound() is
+        // called before `return shell`, so without this yield any early exit
+        // that writes to the loader (e.g. "waiting for Round N") ran before the
+        // element existed and left "⏳ Loading scores…" up forever.
+        await new Promise(r => setTimeout(r, 0));
         try {
           {
             const locks0 = po.pointsRounds?.eliminations || {};
