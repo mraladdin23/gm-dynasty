@@ -9466,7 +9466,8 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
   // include weeks strictly before this one; the in-progress week's matchups
   // shouldn't affect win/loss/PF until it finishes.
   let _cachedNflState = null;
-  let _nflGateFetched = false; // one NFL-state fetch for the playoffs gate, never a loop
+  let _nflGateFetched = false;
+  let _lastPlayoffDiag = null; // set by the Playoffs tab render; see diagnosePlayoffs() // one NFL-state fetch for the playoffs gate, never a loop
   async function _getCompletedNflWeek() {
     if (_cachedNflState && (Date.now() - _cachedNflState.fetchedAt) < 300000) {
       return _cachedNflState.completedWeek;
@@ -19945,6 +19946,10 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
           const isFinal = i === (po.pointsRounds.rounds.length - 1);
           tabs.push({ id:`round_${i}`, label: isFinal ? "🏆 Championship" : `Round ${i+1}` });
         });
+        // Playoff Settings shows two default rounds even when none were ever
+        // saved, so it looks configured — but nothing is stored, and the round
+        // tabs silently disappeared. Show a tab that says what's wrong instead.
+        if (!(po.pointsRounds?.rounds || []).length) tabs.push({ id:"round_unsaved", label:"Round 1" });
       } else if (mode === "h2h_bracket") {
         tabs.push({ id:"bracket", label:"🥊 Bracket" });
       } else if (mode === "custom_rounds") {
@@ -20336,6 +20341,15 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
       // it on a timer with fresh scores — see the refresh scheduler at the end.
       const _loadRound = async () => {
         try {
+          {
+            const locks0 = po.pointsRounds?.eliminations || {};
+            const waitOn = Array.from({ length: roundIdx }, (_, ri) => ri).find(ri => !locks0[ri]);
+            if (waitOn != null) {
+              const l = document.getElementById(loaderId);
+              if (l) l.textContent = `⏳ Results aren't available until Round ${waitOn + 1} is complete. This round's field is set once every Round ${waitOn + 1} game is final.`;
+              return;
+            }
+          }
           // We need weekly scores for:
           //   - All previous rounds (to correctly simulate who advanced into this round)
           //   - This round (to show/sort by current week combined score)
@@ -22226,6 +22240,9 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
       if (tabId==="bracket")       return _renderBracket();
       if (tabId==="league_champs") return _renderLeagueChamps();
       if (tabId==="wc_bracket")    return _renderWCBracket();
+      if (tabId === "round_unsaved") return `<div class="trn-po-empty">${isAdmin
+        ? `Playoff rounds haven't been saved for ${_esc(activeY)}. Open <strong>Playoff Settings → Points Rounds</strong>, check the rounds, and click <strong>Save Rounds</strong> — the defaults shown there aren't stored until you save.`
+        : "Playoff rounds haven't been set up yet. Check back soon."}</div>`;
       if (tabId.startsWith("round_"))   return _renderPointsRound(parseInt(tabId.split("_")[1]));
       if (tabId.startsWith("cround_"))  return _renderCustomRound(parseInt(tabId.split("_")[1]));
       if (tabId.startsWith("wcgroup_")) return _renderWCGroup(parseInt(tabId.split("_")[1]));
@@ -22238,6 +22255,94 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
       if (tabId === "dec_bylgue")      return await _renderDecathlonByLeague();
       return _renderContent(tabId);
     };
+
+    // ── Playoffs diagnostic ─────────────────────────────────────────────────
+    // Plain-language report of what the Playoffs tab is working from and why a
+    // round might not show or score correctly. Button in the header (admins),
+    // or DLRTournament.diagnosePlayoffs() in the console for the open tab.
+    const _runPlayoffDiag = async () => {
+      const L = [], warn = [];
+      const yrs = Object.keys(t.playoffs || {}).filter(k => /^\d{4}$/.test(k)).sort();
+      L.push(`Tournament: ${t.meta?.name || tid} (${tid})`);
+      L.push(`Year shown: ${activeY}${_tournamentYear ? " (from the year selector)" : " (default)"}`);
+      L.push(`Playoff configs saved for: ${yrs.length ? yrs.map(y => `${y} = ${t.playoffs[y]?.mode || "no mode"}${t.playoffs[y]?.pointsRounds?.rounds?.length ? ` (${t.playoffs[y].pointsRounds.rounds.length} rounds)` : ""}`).join(", ") : "none"}`);
+      if (!t.playoffs?.[activeY]) warn.push(`No playoff config is saved for ${activeY}. Switch the year selector, or save Playoff Settings for ${activeY}.`);
+      L.push(`Mode for ${activeY}: ${mode}`);
+      L.push(`Playoff start week: ${po.startWeek ?? "NOT SET"}`);
+      if (!po.startWeek) warn.push("Playoff start week isn't set — rounds can't know which week to score.");
+
+      const completed = await _getCompletedNflWeek();
+      L.push(`NFL weeks complete (Sleeper): ${completed ?? "unknown"}`);
+      let latest = 0, lgCount = 0;
+      Object.values(t.standingsCache || {}).forEach(lc => {
+        if (String(lc.year) !== String(activeY)) return; lgCount++;
+        (lc.teams || []).forEach(tm => { latest = Math.max(latest, (tm.wins||0)+(tm.losses||0)+(tm.ties||0)); });
+      });
+      L.push(`Standings: ${lgCount} leagues synced for ${activeY}, most games played = ${latest}`);
+      if (!lgCount) warn.push(`No standings synced for ${activeY} — qualifiers and scores can't be computed.`);
+
+      L.push(`Qualifiers: ${qualifiers.length} (${byeCount} byes) out of ${sortedTeams.length} teams`);
+      const confCounts = {};
+      qualifiers.forEach(tm => { const c = tm.conference || "(none)"; confCounts[c] = (confCounts[c] || 0) + 1; });
+      L.push(`Qualifiers by conference: ${Object.entries(confCounts).map(([c, n]) => `${c} ${n}`).join(", ") || "—"}`);
+
+      if (mode === "points_rounds") {
+        const rounds = po.pointsRounds?.rounds || [];
+        const locks  = po.pointsRounds?.eliminations || {};
+        if (!rounds.length) warn.push("No rounds are saved. Playoff Settings shows defaults, but they aren't stored until you click Save Rounds — this is why there are no round tabs.");
+        let wk = po.startWeek || 0;
+        rounds.forEach((r, i) => {
+          const wpr = r.weeksPerRound || 1, first = wk, last = wk + wpr - 1; wk += wpr;
+          const isFinalR = i === rounds.length - 1;
+          const adv = isFinalR ? "champion" : r.advanceMethod === "pct" ? `top ${r.advancePct || 50}%` : `top ${r.advanceCount || 0}`;
+          const lockN = locks[i] ? Object.keys(locks[i]).length : 0;
+          const state = locks[i] ? `🔒 locked (${lockN} eliminated)`
+            : completed == null ? "unknown" : completed >= last ? "games over — locks when you open this round"
+            : completed >= first - 1 ? "🔴 in progress" : "not started";
+          L.push(`Round ${i + 1}: week${wpr > 1 ? `s ${first}–${last}` : ` ${first}`}, ${adv}${!isFinalR ? `, scope ${r.scope === "conference" ? "PER CONFERENCE" : "overall"}` : ""} — ${state}`);
+          if (locks[i] && completed != null && completed < last)
+            warn.push(`Round ${i + 1} is locked but week ${last} isn't over per Sleeper — the lock is premature (likely written by older code or with a wrong start week). Clear it with DLRTournament.resetPointsRoundsElimination(null, null, ${i}).`);
+          if (!isFinalR && r.scope !== "conference" && Object.keys(confCounts).filter(c => c !== "(none)").length > 1)
+            warn.push(`Round ${i + 1} is scoped Overall, so all conferences are ranked together. Set it to Per Conference in Playoff Settings → Points Rounds and Save Rounds if each conference should advance separately.`);
+        });
+        if (rounds.length && po.startWeek && latest && latest < po.startWeek - 1 && (completed == null || completed < po.startWeek - 1))
+          warn.push(`Regular season isn't complete yet per standings (${latest} games) — the playoff start week is ${po.startWeek}.`);
+      }
+
+      // Score sources
+      const lgPlatform = {};
+      Object.values(t.leagues || {}).forEach(l => { if (l?.leagueId) lgPlatform[String(l.leagueId)] = l.platform || "sleeper"; });
+      const noLid = qualifiers.filter(tm => !leagueIdByTeamKey[_teamKey(tm)]);
+      const nonSleeper = qualifiers.filter(tm => { const lid = leagueIdByTeamKey[_teamKey(tm)]; return lid && lgPlatform[String(lid)] && lgPlatform[String(lid)] !== "sleeper"; });
+      if (noLid.length) warn.push(`${noLid.length} qualifier(s) can't be matched to a league ID, so their scores show "—": ${noLid.slice(0, 5).map(tm => _displayName(tm)).join(", ")}${noLid.length > 5 ? "…" : ""}. Re-sync standings.`);
+      if (nonSleeper.length) warn.push(`${nonSleeper.length} qualifier(s) are in MFL/Yahoo leagues — round scores are only fetched from Sleeper, so they'll show "—".`);
+      if (po.startWeek && completed != null && completed >= po.startWeek - 1) {
+        const lids = [...new Set(qualifiers.map(tm => leagueIdByTeamKey[_teamKey(tm)]).filter(Boolean))].slice(0, 3);
+        for (const lid of lids) {
+          const m = await _fetchWeekScores(lid, po.startWeek);
+          L.push(`Sample score fetch: league ${lid}, week ${po.startWeek} → ${Object.keys(m || {}).length} teams returned`);
+        }
+      }
+      return { lines: L, warnings: warn };
+    };
+    _lastPlayoffDiag = _runPlayoffDiag;
+    setTimeout(() => {
+      document.getElementById("trn-po-diag-btn")?.addEventListener("click", async (e) => {
+        const panel = document.getElementById("trn-po-diag-panel");
+        if (!panel) return;
+        if (panel.innerHTML) { panel.innerHTML = ""; return; }
+        e.target.disabled = true; e.target.textContent = "🔍 Checking…";
+        try {
+          const { lines, warnings } = await _runPlayoffDiag();
+          panel.innerHTML = `<div class="trn-section-card" style="margin:var(--space-3) 0;font-size:.8rem;line-height:1.5">
+            ${warnings.length
+              ? `<div style="font-weight:700;margin-bottom:var(--space-2)">⚠️ ${warnings.length} issue${warnings.length !== 1 ? "s" : ""} found</div><ul style="margin:0 0 var(--space-3) 1.2em;color:#f87171">${warnings.map(w => `<li>${_esc(w)}</li>`).join("")}</ul>`
+              : `<div style="font-weight:700;margin-bottom:var(--space-2);color:#4ade80">✓ No problems found</div>`}
+            <pre style="white-space:pre-wrap;margin:0;font-size:.75rem;color:var(--color-text-dim)">${_esc(lines.join("\n"))}</pre></div>`;
+        } catch (err) { panel.innerHTML = `<div class="trn-po-empty">Diagnose failed: ${_esc(err.message)}</div>`; }
+        finally { e.target.disabled = false; e.target.textContent = "🔍 Diagnose"; }
+      });
+    }, 0);
 
     const _setTabContent = async (tabId) => {
       const el = document.getElementById("trn-po-content");
@@ -22507,7 +22612,9 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
           <div class="trn-po-mode-chip">${{total_points:"Total Points",points_rounds:"Points Rounds",h2h_bracket:"H2H Bracket",custom_rounds:"Custom Rounds",worldcup:"World Cup",decathlon:"Decathlon"}[mode]||mode}</div>
           ${isAdmin ? `<button class="btn-secondary btn-sm" id="trn-po-publish-btn" style="margin-left:auto">📢 Publish</button>` : ""}
           ${isAdmin && mode==="custom_rounds" ? `<button class="btn-secondary btn-sm" id="trn-cr-set-matchups-btn">📋 Set Matchups</button>` : ""}
+          ${isAdmin ? `<button class="btn-secondary btn-sm" id="trn-po-diag-btn">🔍 Diagnose</button>` : ""}
         </div>
+        <div id="trn-po-diag-panel"></div>
         ${isAdmin && mode==="custom_rounds" ? `<div id="trn-cr-matchup-panel"></div>` : ""}
         ${_tabBar(_poViewTab)}
         <div id="trn-po-content"></div>
@@ -24914,9 +25021,23 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
   // Call from console:
   //   await DLRTournament.diagnosePointsRounds('tid', 2025)        // overview of all rounds
   //   await DLRTournament.diagnosePointsRounds('tid', 2025, 1)     // deep-dive round 2 (0-indexed)
+  // Console helpers: default to the tournament currently open, and make sure
+  // we have the FULL tournament (the landing list only holds slim index stubs).
+  async function _diagTournament(tid) {
+    tid = tid || _activeTournamentId;
+    if (!tid) { console.log("No tournament open — open it in DLR first, or pass its ID."); return {}; }
+    let t = _tournaments[tid];
+    if (!t || !t.playoffs || t.standingsCache?._has) {
+      t = (await _tRef(tid).once("value")).val();
+      if (t) { _tournaments[tid] = t; _tournamentLoadedAt[tid] = Date.now(); }
+    }
+    if (!t) console.log("Unknown tid:", tid);
+    return { tid, t };
+  }
+
   async function diagnosePointsRounds(tid, year, roundIdx) {
-    const t  = _tournaments[tid];
-    if (!t) { console.log("Unknown tid:", tid); return; }
+    let t; ({ tid, t } = await _diagTournament(tid));
+    if (!t) return;
     const yr = String(year || Object.keys(t.playoffs || {}).filter(k => /^\d{4}$/.test(k)).sort().pop());
     const po = t.playoffs?.[yr];
     if (!po) { console.log("No playoff config for year", yr); return; }
@@ -25073,8 +25194,8 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
   //   await DLRTournament.resetPointsRoundsElimination('tid', 2025, 1)   // round 2 only
   //   await DLRTournament.resetPointsRoundsElimination('tid', 2025)      // all rounds
   async function resetPointsRoundsElimination(tid, year, roundIdx) {
-    const t  = _tournaments[tid];
-    if (!t) { console.log("Unknown tid:", tid); return; }
+    let t; ({ tid, t } = await _diagTournament(tid));
+    if (!t) return;
     const yr = String(year || Object.keys(t.playoffs || {}).filter(k => /^\d{4}$/.test(k)).sort().pop());
     const ref = roundIdx != null
       ? GMD.child(`tournaments/${tid}/playoffs/${yr}/pointsRounds/eliminations/${roundIdx}`)
@@ -25572,6 +25693,14 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
     diagnoseDivisionJoin,
     diagPerf,
     rebuildTournamentIndex,
+    // Console: open a tournament's Playoffs tab first, then run this.
+    diagnosePlayoffs: async () => {
+      if (!_lastPlayoffDiag) { console.log("Open a tournament's Playoffs tab first."); return; }
+      const { lines, warnings } = await _lastPlayoffDiag();
+      console.group("[diagnosePlayoffs]"); lines.forEach(l => console.log(l));
+      warnings.forEach(w => console.warn("⚠️ " + w)); if (!warnings.length) console.log("✓ No problems found");
+      console.groupEnd(); return { lines, warnings };
+    },
     pruneOrphanedTournaments,
     republishAllPublic,
     getTournamentName: (tid) => _tournaments[tid]?.meta?.name || null,
