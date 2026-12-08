@@ -9466,6 +9466,7 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
   // include weeks strictly before this one; the in-progress week's matchups
   // shouldn't affect win/loss/PF until it finishes.
   let _cachedNflState = null;
+  let _nflGateFetched = false; // one NFL-state fetch for the playoffs gate, never a loop
   async function _getCompletedNflWeek() {
     if (_cachedNflState && (Date.now() - _cachedNflState.fetchedAt) < 300000) {
       return _cachedNflState.completedWeek;
@@ -19426,7 +19427,21 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
     // Admins always see the full tab so they can configure it during the season.
     // Also bypass if playoffs are published — finalRankings or published flag means season is done.
     const playoffsPublished = !!(po.published || po.finalRankings);
-    if (mode !== "worldcup" && mode !== "decathlon" && !isAdmin && !playoffsPublished && !_playoffsUnderway(t, po, activeY)) {
+    // _playoffsUnderway alone can never pass when meta.playoffStartWeek is set:
+    // standings sync stops counting at playoffStartWeek-1, so "games played"
+    // never reaches startWeek. Also open the tab once the regular season is
+    // done per standings or per the NFL calendar, so Round 1's field shows.
+    const _nflDone = po.startWeek && _cachedNflState?.completedWeek != null
+      && _cachedNflState.completedWeek >= po.startWeek - 1;
+    if (mode !== "worldcup" && mode !== "decathlon" && !playoffsPublished
+        && po.startWeek && !_cachedNflState && !_nflGateFetched) {
+      _nflGateFetched = true;
+      body.innerHTML = `<div class="trn-loading"><div class="spinner"></div> Loading playoffs…</div>`;
+      _getCompletedNflWeek().finally(() => _renderPlayoffsTab(tid, t, body));
+      return;
+    }
+    if (mode !== "worldcup" && mode !== "decathlon" && !isAdmin && !playoffsPublished
+        && !_playoffsUnderway(t, po, activeY) && !_regSeasonComplete(t, po, activeY) && !_nflDone) {
       const startWeek = po.startWeek;
       body.innerHTML = `
         <div class="trn-empty" style="padding:var(--space-8) 0">
@@ -19953,6 +19968,19 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
     };
     const tabs = _buildTabs();
     let _poViewTab = tabs[0].id;
+    // Once the regular season is over, open on the round in play (the first
+    // round not yet locked) instead of the qualification Standings table —
+    // the same "land on the current step" behavior the other modes have.
+    if (mode === "points_rounds" && (po.pointsRounds?.rounds || []).length) {
+      const regDone = _regSeasonComplete(t, po, activeY) || _nflDone;
+      if (regDone) {
+        const locks = po.pointsRounds?.eliminations || {};
+        const nRounds = po.pointsRounds.rounds.length;
+        let cur = 0;
+        while (cur < nRounds - 1 && locks[cur] && Object.keys(locks[cur]).length) cur++;
+        _poViewTab = `round_${cur}`;
+      }
+    }
 
     const _tabBar = (active) => `
       <div class="trn-po-subtab-bar">
@@ -19992,6 +20020,45 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
       const qualTeams = sortedTeams.filter(tm => qualSet.has(_teamKey(tm)));
       const elimTeams = sortedTeams.filter(tm => !qualSet.has(_teamKey(tm)));
       const displayTeams = [...qualTeams, ...elimTeams];
+
+      // Conference tournaments: show each conference as its own block with its
+      // own qualification cut, instead of one combined list. Non-qualifiers
+      // read "Did Not Qualify" — nobody is eliminated from the playoffs here.
+      const _q = po.qualification || {};
+      const confView = mode !== "total_points" && sortedTeams.some(tm => tm.conference) && (
+        po.pointsRounds?.rounds?.[0]?.scope === "conference"
+        || (_q.method === "top_per_group" && _q.scope === "conference")
+        || (_q.steps || []).some(st => st.scope === "conference"));
+      if (confView) {
+        const confs = [...new Set(sortedTeams.map(tm => tm.conference || "Unassigned"))].sort();
+        const blocks = confs.map(c => {
+          const inC = sortedTeams.filter(tm => (tm.conference || "Unassigned") === c);
+          const q = inC.filter(tm => qualSet.has(_teamKey(tm)));
+          const e = inC.filter(tm => !qualSet.has(_teamKey(tm)));
+          const rows = [...q, ...e].map((tm, i) => {
+            const isQ = i < q.length, isBye = byeSet.has(_teamKey(tm));
+            const cut = (i === q.length && e.length)
+              ? `<tr class="trn-po-cut-row"><td colspan="5"><div class="trn-po-cut-divider">— ${_esc(c)} Cut Line — ${q.length} qualified · ${e.length} did not qualify —</div></td></tr>` : "";
+            return `${cut}<tr class="${isBye ? "trn-po-row--bye-seed" : isQ ? "trn-po-row--qualified" : "trn-po-row--eliminated"}">
+              <td class="trn-po-rank">${i + 1}</td>
+              <td class="trn-po-team-name"><div>${_esc(_displayName(tm))}</div><div class="trn-po-team-sub">${_esc(tm.leagueName || "—")}</div></td>
+              <td class="trn-po-num">${tm.wins ?? 0}–${tm.losses ?? 0}</td>
+              <td class="trn-po-num trn-po-pf">${(tm.pf || 0).toFixed(2)}</td>
+              <td>${isBye ? `<span class="trn-po-badge trn-po-badge--bye">BYE</span>`
+                : isQ ? `<span class="trn-po-badge trn-po-badge--qualified">✓ Qualified</span>`
+                : `<span class="trn-po-badge" style="opacity:.6">Did Not Qualify</span>`}</td></tr>`;
+          }).join("");
+          return `<tr class="trn-po-conf-head" data-conf="${_esc(c)}"><td colspan="5" style="font-weight:700;font-size:.8rem;letter-spacing:.04em;text-transform:uppercase;padding-top:var(--space-3);color:var(--color-text-dim)">${_esc(c)}</td></tr>${rows}`;
+        }).join("");
+        return `
+          <div class="trn-po-tp-note">${qualifiers.length} qualified across ${confs.length} conferences${byeCount ? ` · ${byeCount} bye${byeCount!==1?"s":""}` : ""}${sw ? ` · Playoffs Wk ${sw}` : ""}</div>
+          <div class="trn-po-table-wrap">
+            <table class="trn-po-table">
+              <thead><tr><th>#</th><th>Team</th><th class="trn-po-th-num">W–L</th><th class="trn-po-th-num">PF</th><th>Status</th></tr></thead>
+              <tbody>${blocks}</tbody>
+            </table>
+          </div>`;
+      }
 
       const _row = (tm, i) => {
         const isQ   = i < qualTeams.length;   // first block = qualified
@@ -20252,6 +20319,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
           <div id="${loaderId}" style="font-size:.8rem;color:var(--color-text-dim);padding:var(--space-2) 0">
             ⏳ Loading scores…
           </div>
+          <div id="${tableId}-live" style="display:none;font-size:.75rem;color:var(--color-text-dim);margin-bottom:var(--space-2)"></div>
           <div id="${tableId}-bye-bar" style="display:none"></div>
           <table class="${tableClass}" id="${tableId}" style="display:none">
             <thead><tr>
@@ -20264,7 +20332,9 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
         </div>`;
 
       // ── Async: fetch all weeks needed, simulate advancement, render ─────
-      (async () => {
+      // Wrapped as a named function (not an IIFE) so a live round can re-run
+      // it on a timer with fresh scores — see the refresh scheduler at the end.
+      const _loadRound = async () => {
         try {
           // We need weekly scores for:
           //   - All previous rounds (to correctly simulate who advanced into this round)
@@ -20279,6 +20349,17 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
             }
           } else if (weekNum) {
             for (let w = 0; w < wpr; w++) weeksNeeded.push(weekNum + w);
+          }
+
+          // Every time the round is opened (or auto-refreshes), drop cached
+          // scores for weeks that aren't final yet so the admin always sees
+          // current Sleeper points. Completed weeks stay cached.
+          {
+            const doneWk = await _getCompletedNflWeek();
+            Object.keys(_weekScoreCache).forEach(k => {
+              const w = parseInt(k.split("|")[1]);
+              if (doneWk == null || w > doneWk) { delete _weekScoreCache[k]; delete _weekMatchupCache[k]; }
+            });
           }
 
           // Fetch all needed weeks for all leagues in the full qualifier pool
@@ -20534,6 +20615,10 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
                 if (deferredToWrite) {
                   writes[`pointsRounds/deferredEliminations/${roundIdx + 1}`] = deferredToWrite;
                 }
+                if (!t.meta?.isPrivate) {
+                  GMD.child(`publicTournaments/${tid}/playoffs/${activeY}/prLocks/${roundIdx}`).set(elimMap)
+                    .catch(e => console.warn("[Points Rounds] public lock mirror failed:", e.message));
+                }
                 _tPlayoffsRef(tid, activeY).update(writes)
                   .then(() => {
                     // Update local cache so subsequent renders in this session see it immediately
@@ -20717,7 +20802,14 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
               ? { hasData: false }
               : _playoffExpandRowAttrs(tm, leagueIdByTeamKey[_teamKey(tm)], weekNum);
 
-            return `<tr class="${rowCls}${expandInfo.hasData ? " trn-po-row--expandable" : ""}"${rowStyle}
+            // Conference header at the start of each conference block so a
+            // conference-scoped round reads as separate pools, not one list.
+            const prevRow = rowStates[i - 1];
+            const confHead = (roundConfScoped && !isByeTeam && (!prevRow || prevRow.isByeTeam || prevRow.tm.conference !== tm.conference))
+              ? `<tr class="trn-po-conf-head" data-conf="${_esc(tm.conference || "Unassigned")}"><td colspan="${colSpan}" style="font-weight:700;font-size:.8rem;letter-spacing:.04em;text-transform:uppercase;padding-top:var(--space-3);color:var(--color-text-dim)">${_esc(tm.conference || "Unassigned")}</td></tr>`
+              : "";
+
+            return `${confHead}<tr class="${rowCls}${expandInfo.hasData ? " trn-po-row--expandable" : ""}"${rowStyle}
               ${roundConfScoped ? `data-conf="${_esc(tm.conference || "Unassigned")}"` : ""}
               ${expandInfo.hasData ? `${expandInfo.attrs} ${expandInfo.dataAttr}` : ""}>
               <td class="trn-po-rank">${i+1}</td>
@@ -20748,7 +20840,11 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
           // this filter changes), so the two mechanisms don't fight over the
           // same rows' display style.
           const confFilterEl = document.getElementById(confFilterId);
-          if (confFilterEl && table) {
+          if (confFilterEl && table && confFilterEl.dataset.wired) {
+            // Refresh pass: listener already attached, just re-apply to the new rows.
+            confFilterEl.dispatchEvent(new Event("change"));
+          } else if (confFilterEl && table) {
+            confFilterEl.dataset.wired = "1";
             const _applyConfFilter = () => {
               const val = confFilterEl.value;
               table.querySelectorAll("tbody tr[data-conf]").forEach(tr => {
@@ -20763,7 +20859,11 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
           // Bye collapse bar
           if (poolByes > 0) {
             const byeBar = document.getElementById(tableId + "-bye-bar");
-            if (byeBar) {
+            if (byeBar && byeBar.dataset.wired) {
+              // Refresh pass: re-apply the current show/hide state to the new rows.
+              byeBar.querySelector("button")?.click(); byeBar.querySelector("button")?.click();
+            } else if (byeBar) {
+              byeBar.dataset.wired = "1";
               let byesVisible = false;
               const _updateByeBar = () => {
                 byeBar.innerHTML = `<button class="trn-po-bye-toggle" onclick="">
@@ -20789,12 +20889,43 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
             }
           }
 
+          // ── Live refresh while this round's games are in progress ──────
+          // Scores only change between kickoff of the round's first week and
+          // the end of its last week, and only until the round is locked.
+          // Refreshes every 3 min (Sleeper allows ~1000 req/min and a big
+          // tournament can need several hundred league fetches per pass).
+          const _completedNow = await _getCompletedNflWeek();
+          const _roundLastWk  = weekNum != null ? weekNum + wpr - 1 : null;
+          const _isLiveRound  = !lockedElims[roundIdx] && _roundLastWk != null && _completedNow != null
+            && _completedNow >= weekNum - 1 && _completedNow < _roundLastWk;
+          const liveEl = document.getElementById(tableId + "-live");
+          if (liveEl) {
+            liveEl.style.display = _isLiveRound ? "" : "none";
+            liveEl.textContent = _isLiveRound
+              ? `🔴 Live — scores refresh every 3 minutes · last updated ${new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}. Advance/eliminate is final once every game in the round is over.`
+              : "";
+          }
+          if (_isLiveRound && table) {
+            const tableNode = table;
+            setTimeout(() => {
+              // Stop if the user switched tabs/tournaments (table replaced or gone).
+              if (document.getElementById(tableId) !== tableNode) return;
+              if (document.hidden) { _loadRound(); return; }
+              Object.keys(_weekScoreCache).forEach(k => {
+                const w = parseInt(k.split("|")[1]);
+                if (w >= weekNum && w <= _roundLastWk) { delete _weekScoreCache[k]; delete _weekMatchupCache[k]; }
+              });
+              _loadRound();
+            }, 180000);
+          }
+
         } catch(e) {
           const loader = document.getElementById(loaderId);
           if (loader) loader.textContent = "⚠️ Could not load round data: " + e.message;
           console.error("[Playoffs] Round render error:", e);
         }
-      })();
+      };
+      _loadRound();
 
       return shell;
     };
@@ -22769,6 +22900,14 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
         recognizeLeagueChampions: !!(po.recognizeLeagueChampions),
         leagueChamps,
         weeklyScores,
+        // Points Rounds: public page computes rounds live from Sleeper using
+        // the qualifier list + round config + locked eliminations, instead of
+        // a frozen positional snapshot (which showed "Eliminated" before games
+        // were played and ignored conference scope).
+        ...(mode === "points_rounds" ? {
+          prLive:  true,
+          prLocks: po.pointsRounds?.eliminations || null
+        } : {}),
         // ── World Cup: include all config so public page renders without extra fetches ──
         ...(mode === "worldcup" ? {
           worldcupGroups:        po.worldcupGroups        || [],
@@ -22814,7 +22953,8 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
           teamId:      tm.teamId    || "",
           leagueId:    _leagueIdForTeam(tm),
           qualified:   qualSet.has(_teamKey(tm)),
-          bye:         byeSet.has(_teamKey(tm))
+          bye:         byeSet.has(_teamKey(tm)),
+          teamKey:     _teamKey(tm)
         })),
         publishedAt: Date.now()
       };
