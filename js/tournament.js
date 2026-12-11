@@ -21204,7 +21204,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
 
       // Build bracket round-by-round.
       // bracket[ri] = [{ a, b, teamA, teamB, scoreA, scoreB, winner, bye }]
-      //  • Round 1 uses standard bracket slots (1v32, 16v17, 8v25 …) so each
+      //  • Round 1 uses standard bracket slots (1v32, 16v17 … 2v31 at the bottom) so each
       //    pair of adjacent cards feeds the card beside them in the next round.
       //  • A winner is decided only once every week of that round is over per
       //    the NFL schedule — mid-week scores never advance anyone.
@@ -21229,11 +21229,22 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
         return { a: label(teamA) || (bye ? "BYE" : ""), b: label(teamB) || (bye ? "BYE" : ""),
                  teamA, teamB, scoreA, scoreB, winner, bye };
       };
-      const _slotOrder = (n) => { let o = [1]; while (o.length < n) { const m = o.length * 2; o = o.flatMap(x => [x, m + 1 - x]); } return o; };
-      const order = _slotOrder(bracketSize);
-      const r0 = [];
-      for (let i = 0; i < bracketSize / 2; i++)
-        r0.push(_mkMatch(seeds[order[2*i] - 1] || null, seeds[order[2*i+1] - 1] || null, 0));
+      // Display order of matches by their higher seed, standard layout:
+      // #1 at the very top, #2 at the very bottom, #4 at the bottom of the
+      // top half, #3 at the top of the bottom half (8 teams: 1v8, 4v5 | 3v6,
+      // 2v7). Built by splitting each slot and mirroring every other one, so
+      // adjacent cards still feed the same next-round matchup.
+      const _matchTopSeeds = (numMatches) => {
+        let o = [1];
+        while (o.length < numMatches) {
+          const m = o.length * 2;
+          o = o.flatMap((x, i) => i % 2 === 0 ? [x, m + 1 - x] : [m + 1 - x, x]);
+        }
+        return o;
+      };
+      const _pairsInOrder = (n) => _matchTopSeeds(n / 2).map(hi => [hi, n + 1 - hi]);
+      const r0 = _pairsInOrder(bracketSize).map(([hi, lo]) =>
+        _mkMatch(seeds[hi - 1] || null, seeds[lo - 1] || null, 0));
       bracket.push(r0);
 
       for (let ri = 1; ri < numRounds; ri++) {
@@ -21243,9 +21254,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
         if (reseed && winners.every(Boolean)) {
           // Reseed: remaining teams re-paired best vs worst by original seed
           const pool = [...winners].sort((a, b) => (_seedNo.get(_teamKey(a)) || 999) - (_seedNo.get(_teamKey(b)) || 999));
-          const ord = _slotOrder(pool.length);
-          pairs = [];
-          for (let i = 0; i < pool.length / 2; i++) pairs.push([pool[ord[2*i] - 1], pool[ord[2*i+1] - 1]]);
+          pairs = _pairsInOrder(pool.length).map(([hi, lo]) => [pool[hi - 1], pool[lo - 1]]);
         } else if (reseed) {
           pairs = Array.from({ length: prev.length / 2 }, () => [null, null]); // TBD until the round is done
         } else {
