@@ -9167,6 +9167,7 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
         else                                     { resolvedName = team.teamName || "Unknown"; nameSource = "team name (no username, no registration match)"; }
         allRows.push({
           rank:        team.computedRank,
+          teamId:      team.teamId,
           teamName:    resolvedName,
           nameSource,
           // Keep original API name for search/matching
@@ -9208,6 +9209,16 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
     const regComplete  = _regSeasonComplete(t, stPo, activePoYear);
     // Qualification count — how many teams advance to playoffs
     const stQualCount  = _computeQualCount(t, stPo);
+    // Who actually qualifies, computed by the tournament's qualification rule
+    // (top PF, top record, per division, composite…). The table used to mark
+    // the first N rows "In" in whatever order they were displayed, so with
+    // the default record ranking it showed the top 32 by RECORD in a
+    // points-qualified tournament, and re-sorting just moved the labels.
+    let stQualKeys = null;
+    try {
+      const qr = _computeQualification(t, activePoYear);
+      if (qr?.qualSet && (stPo.qualification?.method || "") && qr.mode !== "total_points") stQualKeys = qr.qualSet;
+    } catch (e) { console.warn("[Standings] qualification lookup failed:", e.message); }
 
     const leagues = [...new Set(allRows.map(r => r.leagueName).filter(Boolean))].sort();
     const hasLeagueFilter = leagues.length > 1;
@@ -9252,7 +9263,7 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
         </span>
       </div>
       <div id="trn-standings-wrap">
-        ${_buildStandingsTable(allRows, hasConf, hasDiv, "flat", extraCols, regComplete, stQualCount, donorKeys)}
+        ${_buildStandingsTable(allRows, hasConf, hasDiv, "flat", extraCols, regComplete, stQualCount, donorKeys, stQualKeys)}
       </div>
     `;
 
@@ -9281,7 +9292,7 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
       }
       rows = _sortRows(rows, _standingsSort.col, _standingsSort.dir);
       const wrap = document.getElementById("trn-standings-wrap");
-      if (wrap) wrap.innerHTML = _buildStandingsTable(rows, hasConf, hasDiv, grp, extraCols, regComplete, stQualCount, donorKeys);
+      if (wrap) wrap.innerHTML = _buildStandingsTable(rows, hasConf, hasDiv, grp, extraCols, regComplete, stQualCount, donorKeys, stQualKeys);
       _wireStandingSortHeaders(allRows, hasConf, hasDiv);
     };
 
@@ -9318,8 +9329,13 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
     });
   }
 
-  function _buildStandingsTable(rows, hasConf, hasDiv, groupMode, extraCols, regComplete, qualCount, donorKeys) {
+  function _buildStandingsTable(rows, hasConf, hasDiv, groupMode, extraCols, regComplete, qualCount, donorKeys, qualKeys) {
     donorKeys = donorKeys || new Set();
+    // qualKeys: Set of "leagueName|teamId" that actually qualify. When given,
+    // a row's In/Out comes from membership, so it stays with the team no
+    // matter how the table is sorted or filtered.
+    const _rowQualKey = (r) => (r.leagueName || "") + "|" + (r.teamId || r.rawTeamName || r.teamName);
+    const _isQualRow = (r, i) => qualKeys ? qualKeys.has(_rowQualKey(r)) : i < qualCount;
     const extra = extraCols || [];
     const showCutLine = qualCount != null && qualCount > 0 && qualCount < rows.length;
     // Badges: show "↑ Advances" / "Eliminated" only when regular season is complete.
@@ -9358,8 +9374,8 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
     };
 
     const rowHtml = (r, i) => {
-      const isQual  = showCutLine && i < qualCount;
-      const isElim  = showCutLine && i >= qualCount;
+      const isQual  = showCutLine && _isQualRow(r, i);
+      const isElim  = showCutLine && !isQual;
       const rowCls  = showCutLine ? (isQual ? "trn-po-row--advance" : "trn-po-row--cut") : "";
       const badge   = showCutLine
         ? (regComplete
@@ -9418,11 +9434,20 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
 
     const buildRows = (rowArr) => {
       let html = "";
+      // With real qualification data, draw the cut line only where the
+      // current order actually splits qualifiers from the rest (every row
+      // above qualifies, every row below doesn't) — e.g. sorted by PF in a
+      // points-qualified tournament. In any other order there's no single
+      // line, so the In/Out badges carry it alone.
+      const flags = rowArr.map((r, i) => _isQualRow(r, i));
+      const nQ = flags.filter(Boolean).length;
+      const contiguous = flags.every((f, i) => f === (i < nQ));
+      const cutAt = qualKeys ? (contiguous && nQ > 0 && nQ < rowArr.length ? nQ : -1)
+                             : (rowArr.length > qualCount ? qualCount : -1);
       rowArr.forEach((r, i) => {
-        // Insert cut line divider between last qualifier and first eliminated
-        if (showCutLine && i === qualCount && rowArr.length > qualCount) {
+        if (showCutLine && i === cutAt) {
           const colSpan = 5 + extra.length + (showCutLine ? 1 : 0);
-          html += `<tr class="trn-po-cut-row"><td colspan="${colSpan}"><div class="trn-po-cut-divider">— Playoff Cut Line — top ${qualCount}${regComplete ? " qualify" : ""} —</div></td></tr>`;
+          html += `<tr class="trn-po-cut-row"><td colspan="${colSpan}"><div class="trn-po-cut-divider">— Playoff Cut Line — ${qualKeys ? `${nQ} qualify` : `top ${qualCount}`}${!qualKeys && regComplete ? " qualify" : ""} —</div></td></tr>`;
         }
         html += rowHtml(r, i);
       });
@@ -9466,6 +9491,7 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
   // include weeks strictly before this one; the in-progress week's matchups
   // shouldn't affect win/loss/PF until it finishes.
   let _cachedNflState = null;
+  let _poStSort = { col: null, dir: "desc" }; // Playoffs → Standings header sort
   let _nflGateFetched = false;
   let _lastPlayoffDiag = null; // set by the Playoffs tab render; see diagnosePlayoffs() // one NFL-state fetch for the playoffs gate, never a loop
   async function _getCompletedNflWeek() {
@@ -20022,9 +20048,43 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
       }
       // Sort: qualified teams first (by PF desc), then eliminated (by PF desc)
       // Per-division rules scatter Q/E throughout sorted order so we group them cleanly
-      const qualTeams = sortedTeams.filter(tm => qualSet.has(_teamKey(tm)));
-      const elimTeams = sortedTeams.filter(tm => !qualSet.has(_teamKey(tm)));
+      // Order within each block follows the qualification rule (top PF →
+      // by PF, top record → by record). sortedTeams is record-first for H2H
+      // brackets, which made a points-qualified field look unsorted.
+      const _q0 = po.qualification || {};
+      const _qMetric = _q0.method === "top_pf" || _q0.method === "top_per_group" ? "pf"
+        : _q0.method === "top_record" ? "record"
+        : (_q0.steps || []).length && (_q0.steps || []).every(st => st.type === "top_pf" || st.type === "wins_threshold") ? "pf"
+        : null;
+      const _baseOrder = _qMetric ? _sortByMetric(sortedTeams, _qMetric) : sortedTeams;
+      let qualTeams = _baseOrder.filter(tm => qualSet.has(_teamKey(tm)));
+      let elimTeams = _baseOrder.filter(tm => !qualSet.has(_teamKey(tm)));
+      // Header sorting (click Team / W–L / PF). Sorts within each block so the
+      // qualified group stays together and the cut line stays meaningful.
+      if (_poStSort.col) {
+        const m = _poStSort.dir === "asc" ? 1 : -1;
+        const cmp = (a, b) => _poStSort.col === "team"
+          ? m * String(_displayName(a)).localeCompare(String(_displayName(b)))
+          : _poStSort.col === "record"
+            ? m * ((((a.wins||0)-(a.losses||0)) - ((b.wins||0)-(b.losses||0))) || ((a.pf||0)-(b.pf||0)))
+            : m * ((a.pf||0) - (b.pf||0));
+        qualTeams = [...qualTeams].sort(cmp);
+        elimTeams = [...elimTeams].sort(cmp);
+      }
       const displayTeams = [...qualTeams, ...elimTeams];
+      setTimeout(() => {
+        document.querySelectorAll("#trn-po-content [data-po-sort]").forEach(th => {
+          th.onclick = () => {
+            const col = th.dataset.poSort;
+            _poStSort = _poStSort.col === col
+              ? { col, dir: _poStSort.dir === "asc" ? "desc" : "asc" }
+              : { col, dir: col === "team" ? "asc" : "desc" };
+            const el = document.getElementById("trn-po-content");
+            if (el) el.innerHTML = _renderStandingsView();
+          };
+        });
+      }, 0);
+      const _sortIcon = (col) => _poStSort.col === col ? (_poStSort.dir === "asc" ? " ↑" : " ↓") : ` <span style="opacity:.4">⇅</span>`;
 
       // Conference tournaments: show each conference as its own block with its
       // own qualification cut, instead of one combined list. Non-qualifiers
@@ -20114,9 +20174,10 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
         <div class="trn-po-table-wrap">
           <table class="trn-po-table">
             <thead><tr>
-              <th>#</th><th>Team</th>
-              <th class="trn-po-th-num">W–L</th>
-              <th class="trn-po-th-num">PF</th>
+              <th>#</th>
+              <th data-po-sort="team" style="cursor:pointer;user-select:none">Team${_sortIcon("team")}</th>
+              <th class="trn-po-th-num" data-po-sort="record" style="cursor:pointer;user-select:none">W–L${_sortIcon("record")}</th>
+              <th class="trn-po-th-num" data-po-sort="pf" style="cursor:pointer;user-select:none">PF${_sortIcon("pf")}</th>
               <th>Status</th>
             </tr></thead>
             <tbody>${displayTeams.map(_row).join("")}</tbody>
