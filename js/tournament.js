@@ -20165,6 +20165,35 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
     // Cache for fetched weekly scores: "leagueId|week" → {rosterId: score}
     const _weekScoreCache  = {};
     const _weekMatchupCache = {}; // { leagueId+"|"+week: [{roster_id, matchup_id, points}] }
+    // leagueId -> { isBestBall, rosterPositions } for the year being shown, so
+    // playoff scoring uses the same live lineup math as the Matchups tab.
+    const _poBBMap = {};
+    Object.values(t.standingsCache || {}).forEach(lc => {
+      if (lc.year && String(lc.year) !== String(activeY)) return;
+      const lid = String(lc.leagueId || lc.league_id || "");
+      if (lid) _poBBMap[lid] = { isBestBall: !!lc.isBestBall, rosterPositions: lc.rosterPositions || [] };
+    });
+    let _poPlayersLoaded = false;
+
+    // Live team score for one Sleeper matchup row. Sleeper's top-level
+    // `points` isn't reliable mid-week (best-ball leagues keep a placeholder
+    // until the week is final), which froze playoff scores and the projected
+    // advance/cut labels built from them. Recompute from per-player points:
+    //   best ball → optimal lineup from players_points (same as Matchups tab)
+    //   normal    → sum of players_points for the set starters
+    const _liveTeamPoints = (m, leagueId) => {
+      const pp = m.players_points || {};
+      const bb = _poBBMap[String(leagueId)];
+      if (bb?.isBestBall && bb.rosterPositions?.length && (m.players || []).length) {
+        try { return _computeBestBallLineup(bb.rosterPositions, m.players, pp, _bbPosOf).total; } catch (_) {}
+      }
+      const starters = (m.starters || []).filter(id => id && id !== "0");
+      if (starters.length && Object.keys(pp).length) {
+        return starters.reduce((sum, id) => sum + (Number(pp[id]) || 0), 0);
+      }
+      return m.points || 0;
+    };
+
     const _fetchWeekScores = async (leagueId, week) => {
       const key = leagueId + "|" + week;
       // Only use cache if BOTH score and matchup data are already stored.
@@ -20175,8 +20204,14 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
         const r = await fetch("https://api.sleeper.app/v1/league/" + leagueId + "/matchups/" + week);
         if (!r.ok) return {};
         const data = await r.json();
+        if (!_poPlayersLoaded && _poBBMap[String(leagueId)]?.isBestBall && typeof DLRPlayers !== "undefined") {
+          _poPlayersLoaded = true;
+          await DLRPlayers.load().catch(() => {}); // _bbPosOf needs player positions
+        }
         const map = {};
-        (data || []).forEach(m => { if (m.roster_id) map[String(m.roster_id)] = m.points || 0; });
+        (data || []).forEach(m => {
+          if (m.roster_id) map[String(m.roster_id)] = Math.round(_liveTeamPoints(m, leagueId) * 100) / 100;
+        });
         _weekScoreCache[key]   = map;
         _weekMatchupCache[key] = data || []; // full matchup rows needed for H2H W/L computation
         return map;
@@ -20588,11 +20623,16 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
               const ca = a.conference || "", cb = b.conference || "";
               if (ca !== cb) return ca.localeCompare(cb);
             }
-            const sa = blendEnabled ? (b.bScore ?? b.wkScore ?? b.pf)
-                                    : (b.wkScore ?? b.pf);
-            const sb = blendEnabled ? (a.bScore ?? a.wkScore ?? a.pf)
-                                    : (a.wkScore ?? a.pf);
-            return sa - sb;
+            // Teams with no score data (league fetch failed / not found) sort
+            // last. Previously they fell back to season PF (~1,500), which put
+            // them above every real weekly score and pinned them at the top of
+            // the projection no matter what happened in the games.
+            const live = (tm) => blendEnabled ? (tm.bScore ?? tm.wkScore) : tm.wkScore;
+            const la = live(a), lb = live(b);
+            if (la == null && lb == null) return (b.pf || 0) - (a.pf || 0);
+            if (la == null) return 1;
+            if (lb == null) return -1;
+            return (lb - la) || ((b.pf || 0) - (a.pf || 0));
           });
           const sortedPool = [...byeSection_, ...compSection_];
 
@@ -20752,6 +20792,8 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
               const pos = projGroupPos[g] || 0;
               projGroupPos[g] = pos + 1;
               const target = _projAdvForGroup(projGroupTotals[g] || 0);
+              // Rank is recomputed from current scores on every load/refresh,
+              // so these labels move as the games do.
               isProjAdv = pos < target;
             }
             return { tm, isByeTeam, isCompAdv, isProjAdv, hasStarted };
