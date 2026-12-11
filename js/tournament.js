@@ -4925,11 +4925,21 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
       const ew  = parseInt(eEl?.dataset.raw)||null;
       if (sw&&ew&&ew<sw) { showToast("End week must be ≥ start week","error"); return; }
       try {
+        const prevSw = _tournaments[tid]?.meta?.playoffStartWeek || null;
         await _poSave({ startWeek:sw, endWeek:ew });
         await _tMetaRef(tid).update({ playoffStartWeek: sw });
         Object.assign(_poLocal(), { startWeek:sw, endWeek:ew });
         if (_tournaments[tid]?.meta) _tournaments[tid].meta.playoffStartWeek = sw;
-        showToast("Weeks saved ✓");
+        if ((sw || null) !== prevSw) {
+          // Standings are a stored snapshot from the last sync — saving the
+          // week alone never changed them, so the old regular-season range
+          // kept showing. Re-sync now with the new range.
+          showToast(sw ? `Weeks saved ✓ — re-syncing standings for Weeks 1–${sw - 1}…` : "Weeks saved ✓ — re-syncing standings…");
+          _syncStandings(tid, _tournaments[tid], _activePoYear)
+            .catch(e => showToast("Standings re-sync failed: " + e.message, "error"));
+        } else {
+          showToast("Weeks saved ✓");
+        }
       } catch(e) { showToast("Failed to save weeks","error"); }
     });
 
@@ -9578,7 +9588,13 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
       for (const [leagueId, l] of Object.entries(batch.leagues || {})) {
         const leagueYear  = batch.year || currentYear;
         const cacheEntry  = existingCache[`${leagueYear}_${leagueId}`];
-        const isComplete  = cacheEntry?.leagueStatus === "complete";
+        // A cached league only counts as reusable if it was synced with the
+        // CURRENT playoff start week. Otherwise changing the start week
+        // (= where the regular season ends) never took effect for leagues
+        // already marked complete — their old week range stayed forever.
+        const sameWeeks   = (cacheEntry?.syncedStartWeek ?? null) === (t.meta?.playoffStartWeek || null)
+                            || (batch.platform && batch.platform !== "sleeper");
+        const isComplete  = cacheEntry?.leagueStatus === "complete" && sameWeeks;
         const isPriorYear = leagueYear < currentYear;
 
         // Skip if: already marked complete OR prior year with cached data.
@@ -9587,7 +9603,7 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
         // on the current year's sync — but for a selected prior year they'll
         // be skipped if there's already data, since their season is over.
         if (isComplete) { skippedComplete++; continue; }
-        if (isPriorYear && cacheEntry?.teams?.length && !yearFilter) { skippedComplete++; continue; }
+        if (isPriorYear && cacheEntry?.teams?.length && !yearFilter && sameWeeks) { skippedComplete++; continue; }
 
         toSync.push({
           leagueId,
@@ -9657,7 +9673,8 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
               (b.wins||0)-(a.wins||0) || (b.pf||0)-(a.pf||0))[0];
             if (regChamp) champion = { ...regChamp, isPlayoffChampion: false };
           }
-          cacheUpdates[ck(l)] = { ...l, teams, leagueStatus: leagueStatus||"", champion, lastSynced: Date.now(), isBestBall: !!isBestBall, rosterPositions: rosterPositions || [] };
+          cacheUpdates[ck(l)] = { ...l, teams, leagueStatus: leagueStatus||"", champion, lastSynced: Date.now(), isBestBall: !!isBestBall, rosterPositions: rosterPositions || [],
+            syncedStartWeek: playoffWeek || null }; // which week range these W/L/PF cover
         }
       } catch(e) { console.warn("[Standings] Sleeper", l.leagueId, e.message); }
       done++; setP(`Syncing${yearLabel} ${done}/${total}…`);
