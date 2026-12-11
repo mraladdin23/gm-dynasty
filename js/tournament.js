@@ -21122,7 +21122,21 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
       const numRounds   = Math.log2(bracketSize);
       const reseed      = !!(po.h2hReseed);
       const startWk     = po.startWeek || null;
-      const seeds       = sortedTeams.slice(0, bracketSize);
+      // Seed metric: the Seeding setting if set; otherwise follow the
+      // qualification rule (qualified by points → seeded by points).
+      const _qm = po.qualification?.method;
+      const seedMetric = po.seeding?.method === "pf" ? "pf"
+        : po.seeding?.method === "record" ? "record"
+        : (_qm === "top_pf" || _qm === "top_per_group") ? "pf" : "record";
+      // Seeds come from the QUALIFIERS (not every team), ordered by the seed
+      // metric. Previously this was sortedTeams.slice(0, bracketSize) —
+      // all teams in record order — so a points-qualified field got the
+      // wrong teams and the wrong seeds.
+      // Byes: the top `byeCount` seeds face an empty slot in Round 1.
+      const _bracketField = Math.max(0, Math.min(bracketSize - byeCount, qualifiers.length));
+      const seeds = _sortByMetric(qualifiers, seedMetric).slice(0, _bracketField);
+      const _seedNo = new Map(seeds.map((tm, i) => [_teamKey(tm), i + 1]));
+      const _completedWk = _cachedNflState?.completedWeek ?? null;
 
       // Per-round week counts. Prefer h2hRounds[ri].weeksPerRound, then h2hRoundWeeks array,
       // then legacy scalar h2hWeeksPerRound; default 1.
@@ -21174,8 +21188,10 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
         }
         if (found === 0) return null;
         if (blend?.enabled) {
-          // Apply season-average blend same as points_rounds: use _wsCombined_ if available
-          const avg = _wsCombined_(tm, 1, Math.max(1, (s || 1) - 1));
+          // Season-average blend, same as Points Rounds: regular-season PF ÷
+          // regular-season weeks. (Used to call _wsCombined_, which only exists
+          // inside the Publish snapshot code → ReferenceError, blank bracket.)
+          const avg = (tm.pf || 0) / Math.max(1, (startWk || 1) - 1);
           if (avg != null) {
             const w = (blend.weight ?? 30) / 100;
             return blend.mode === "additive"
@@ -21186,68 +21202,72 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
         return total;
       };
 
-      // Build bracket round-by-round, optionally reseeding survivors.
-      // bracket[ri] = [{a, b, scoreA, scoreB}]
+      // Build bracket round-by-round.
+      // bracket[ri] = [{ a, b, teamA, teamB, scoreA, scoreB, winner, bye }]
+      //  • Round 1 uses standard bracket slots (1v32, 16v17, 8v25 …) so each
+      //    pair of adjacent cards feeds the card beside them in the next round.
+      //  • A winner is decided only once every week of that round is over per
+      //    the NFL schedule — mid-week scores never advance anyone.
+      //  • Undecided slots stay in the tree as TBD so later rounds line up.
       const bracket = [];
-
-      // Round 0: standard high-vs-low seeding with byes advancing directly.
-      const r0Byes    = seeds.slice(0, byeCount);
-      const r0Players = seeds.slice(byeCount);
-      const r0Matchups = [];
-      for (let i = 0; i < Math.floor(r0Players.length / 2); i++)
-        r0Matchups.push({ a: r0Players[i], b: r0Players[r0Players.length - 1 - i] });
-
-      // Attach Round 0 scores
-      const r0 = r0Matchups.map(m => {
-        const sA = _h2hScore(m.a, 0), sB = _h2hScore(m.b, 0);
-        return { a: _displayName(m.a), b: _displayName(m.b), teamA: m.a, teamB: m.b, scoreA: sA, scoreB: sB };
-      });
+      const _roundOver = (ri) => {
+        const s0 = _roundStart(ri);
+        return s0 != null && _completedWk != null && _completedWk >= s0 + _wprFor(ri) - 1;
+      };
+      const _mkMatch = (teamA, teamB, ri) => {
+        const bye = ri === 0 && !!teamA !== !!teamB;
+        const scoreA = teamA && !bye ? _h2hScore(teamA, ri) : null;
+        const scoreB = teamB && !bye ? _h2hScore(teamB, ri) : null;
+        let winner = null;
+        if (bye) winner = teamA || teamB;
+        else if (teamA && teamB && scoreA != null && scoreB != null && _roundOver(ri)) {
+          const tie = _resolveH2HTie(teamA, teamB, scoreA, scoreB, po.tieHandling);
+          if (tie.tieNote) console.warn(`[H2H Bracket] Round ${ri+1}: ${tie.tieNote}`);
+          winner = tie.winnerSide === "a" ? teamA : tie.winnerSide === "b" ? teamB : null;
+        }
+        const label = (tm) => tm ? `(${_seedNo.get(_teamKey(tm)) || "?"}) ${_displayName(tm)}` : "";
+        return { a: label(teamA) || (bye ? "BYE" : ""), b: label(teamB) || (bye ? "BYE" : ""),
+                 teamA, teamB, scoreA, scoreB, winner, bye };
+      };
+      const _slotOrder = (n) => { let o = [1]; while (o.length < n) { const m = o.length * 2; o = o.flatMap(x => [x, m + 1 - x]); } return o; };
+      const order = _slotOrder(bracketSize);
+      const r0 = [];
+      for (let i = 0; i < bracketSize / 2; i++)
+        r0.push(_mkMatch(seeds[order[2*i] - 1] || null, seeds[order[2*i+1] - 1] || null, 0));
       bracket.push(r0);
 
-      // Derive survivors from round 0; byes advance automatically.
-      let survivors = [...r0Byes]; // byes first (highest seeds)
-      r0.forEach(m => {
-        let winner = null;
-        if (m.scoreA != null && m.scoreB != null) {
-          const tie = _resolveH2HTie(m.teamA, m.teamB, m.scoreA, m.scoreB, po.tieHandling);
-          if (tie.tieNote) console.warn(`[H2H Bracket] Round 1, ${m.a} vs ${m.b}: ${tie.tieNote}`);
-          winner = tie.winnerSide === "a" ? m.teamA : tie.winnerSide === "b" ? m.teamB : null;
-        }
-        if (winner) survivors.push(winner);
-      });
-      // If reseed, re-sort survivors by record then PF descending.
-      // If fixed bracket, preserve seed order (highest seed first).
-      const _sortSurvivors = (arr) =>
-        reseed
-          ? [...arr].sort((a, b) => (b.wins - a.wins) || (b.pf - a.pf))
-          : arr;
-
-      // Build subsequent rounds
       for (let ri = 1; ri < numRounds; ri++) {
-        const pool = _sortSurvivors(survivors);
-        const matchups = [];
-        for (let i = 0; i < Math.floor(pool.length / 2); i++)
-          matchups.push({ a: pool[i], b: pool[pool.length - 1 - i] });
-        const rnd = matchups.map(m => {
-          const sA = _h2hScore(m.a, ri), sB = _h2hScore(m.b, ri);
-          return { a: _displayName(m.a), b: _displayName(m.b), teamA: m.a, teamB: m.b, scoreA: sA, scoreB: sB };
-        });
-        bracket.push(rnd);
-
-        // Advance winners for next round
-        survivors = [];
-        rnd.forEach(m => {
-          let winner = null;
-          if (m.scoreA != null && m.scoreB != null) {
-            const tie = _resolveH2HTie(m.teamA, m.teamB, m.scoreA, m.scoreB, po.tieHandling);
-            if (tie.tieNote) console.warn(`[H2H Bracket] Round ${ri+1}, ${m.a} vs ${m.b}: ${tie.tieNote}`);
-            winner = tie.winnerSide === "a" ? m.teamA : tie.winnerSide === "b" ? m.teamB : null;
-          }
-          if (winner) survivors.push(winner);
-        });
+        const prev = bracket[ri - 1];
+        const winners = prev.map(m => m.winner);
+        let pairs;
+        if (reseed && winners.every(Boolean)) {
+          // Reseed: remaining teams re-paired best vs worst by original seed
+          const pool = [...winners].sort((a, b) => (_seedNo.get(_teamKey(a)) || 999) - (_seedNo.get(_teamKey(b)) || 999));
+          const ord = _slotOrder(pool.length);
+          pairs = [];
+          for (let i = 0; i < pool.length / 2; i++) pairs.push([pool[ord[2*i] - 1], pool[ord[2*i+1] - 1]]);
+        } else if (reseed) {
+          pairs = Array.from({ length: prev.length / 2 }, () => [null, null]); // TBD until the round is done
+        } else {
+          pairs = Array.from({ length: prev.length / 2 }, (_, k) => [winners[2*k] || null, winners[2*k+1] || null]);
+        }
+        bracket.push(pairs.map(([a, b]) => _mkMatch(a, b, ri)));
       }
 
+      // Current round = first round not fully decided (for the status line)
+      const _curRound = bracket.findIndex(rnd => rnd.some(m => !m.winner));
+      const _roundState = (ri) => {
+        const s0 = _roundStart(ri);
+        if (bracket[ri].every(m => m.winner)) return "final";
+        if (ri > 0 && bracket[ri - 1].some(m => !m.winner)) return "waiting";
+        if (s0 == null || _completedWk == null) return "upcoming";
+        if (_completedWk >= s0 + _wprFor(ri) - 1) return "final";
+        if (_completedWk >= s0 - 1) return "live";
+        return "upcoming";
+      };
+
       // ── Render note ──────────────────────────────────────
+
       const wprSummary = Array.from({length: numRounds}, (_, ri) => _wprFor(ri));
       const allSame    = wprSummary.every(w => w === wprSummary[0]);
       const wprNote    = allSame
@@ -21257,9 +21277,11 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
         <div class="trn-po-bracket-note">
           ${bracketSize}-team bracket
           ${byeCount > 0 ? ` · ${byeCount} first-round bye${byeCount !== 1 ? "s" : ""}` : ""}
-          · Seeded by ${po.seeding?.method === "pf" ? "Points For" : "Record"}
+          · Seeded by ${seedMetric === "pf" ? "Points For" : "Record"}
           ${wprNote}
           ${reseed ? " · Reseeds each round" : ""}
+          ${_curRound >= 0 ? ` · <strong>${getRoundName(_curRound, numRounds)}: ${
+            { live: "🔴 in progress — scores update every minute", final: "final", upcoming: `starts Week ${_roundStart(_curRound) ?? "?"}`, waiting: "waiting on previous round" }[_roundState(_curRound)]}</strong>` : bracket.length ? " · <strong>Complete</strong>" : ""}
         </div>`;
 
       // ── Canvas (T7 — reuses WC tight layout) ─────────────
@@ -21281,13 +21303,14 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
         const roundWk = _roundStart(ri); // first week of this round, for lineup lookup
         const cards  = rnd.map((m, mi) => {
           const hasA = m.scoreA != null, hasB = m.scoreB != null;
-          const winA = hasA && hasB && m.scoreA > m.scoreB;
-          const winB = hasA && hasB && m.scoreB > m.scoreA;
+          // Winner styling only once the round is actually decided
+          const winA = !!m.winner && m.winner === m.teamA && !m.bye;
+          const winB = !!m.winner && m.winner === m.teamB && !m.bye;
           const tRow = (name, score, isWin, isLoss) => {
             const cls = !name ? "trn-wc-bt--tbd" : isWin ? "trn-wc-bt--win" : isLoss ? "trn-wc-bt--loss" : "";
             return `<div class="trn-wc-bteam ${cls}">
               <span class="trn-wc-bteam-name" title="${_esc(name||"")}">${_esc(name||"TBD")}</span>
-              ${(hasA && hasB) ? `<span class="trn-wc-bteam-score">${(score||0).toFixed(1)}</span>` : ""}
+              ${(hasA || hasB) && score != null ? `<span class="trn-wc-bteam-score">${score.toFixed(1)}</span>` : ""}
             </div>`;
           };
           const top        = topOf(ri, mi);
@@ -21316,15 +21339,15 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
           </div>`;
         }).join("");
         return `<div class="trn-wc-col" data-ri="${ri}">
-          <div class="trn-wc-col-header">${getRoundName(ri, nr)} ${_weekTag(ri)}</div>
+          <div class="trn-wc-col-header">${getRoundName(ri, nr)} ${_weekTag(ri)}${
+            { live: ` <span title="In progress">🔴</span>`, final: ` <span style="opacity:.6;font-size:.7rem">Final</span>`, waiting: ``, upcoming: `` }[_roundState(ri)]}</div>
           <div class="trn-wc-col-cards" style="position:relative;height:${totalH}px">${cards}</div>
         </div>`;
       }).join("");
 
       // Champion col
       const finalMatch = bracket[nr-1]?.[0] || {};
-      const champName  = (finalMatch.scoreA != null && finalMatch.scoreB != null)
-        ? (finalMatch.scoreA > finalMatch.scoreB ? finalMatch.a : finalMatch.b) : "";
+      const champName  = finalMatch.winner ? _displayName(finalMatch.winner) : "";
       const champCol = `<div class="trn-wc-col trn-wc-col--champ">
         <div class="trn-wc-col-header">🏆 Champion</div>
         <div class="trn-wc-col-cards" style="display:flex;align-items:center;height:100%">
@@ -21367,7 +21390,8 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
           for (let i = 0; i < w; i++) weeks.push(s + i);
         }
         const liveWk = await _getNflLiveWeek();
-        const liveChanged = liveWk !== _bracketLiveWeek;
+        const compWk = await _getCompletedNflWeek();
+        const liveChanged = liveWk !== _bracketLiveWeek || compWk !== _completedWk;
         _bracketLiveWeek = liveWk;
         const missing = allLids.some(lid => weeks.some(wk => !_weekScoreCache[lid + "|" + wk]));
         if (missing) await Promise.all(allLids.flatMap(lid => weeks.map(wk => _fetchWeekScores(lid, wk))));
