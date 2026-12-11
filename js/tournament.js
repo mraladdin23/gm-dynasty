@@ -10139,6 +10139,22 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
     return "";
   }
 
+  // Returns a copy of a Sleeper matchup row with starters / starters_points /
+  // points replaced by the optimal best-ball lineup. Mid-week, Sleeper's own
+  // fields for a best-ball league are placeholders. Needs DLRPlayers loaded
+  // (for positions); if positions aren't available it returns the row as-is
+  // rather than a bogus empty lineup scored at 0.
+  function _bestBallRow(row, bb) {
+    if (!row || !bb?.isBestBall || !bb.rosterPositions?.length || !(row.players || []).length) return row;
+    try {
+      const calc = _computeBestBallLineup(bb.rosterPositions, row.players, row.players_points || {}, _bbPosOf);
+      if (!calc.starters.length) return row;
+      return { ...row, starters: calc.starters,
+               starters_points: calc.starters.map(id => calc.startersPoints[id]),
+               points: calc.total, _bestBall: true };
+    } catch (e) { return row; }
+  }
+
   async function _fetchMFLStandings(leagueId, year) {
     const hdr = { "User-Agent": "DynastyLockerRoom/1.0" };
     const [rS, rL] = await Promise.all([
@@ -16003,6 +16019,8 @@ Good luck this season!
 
     const _load = async () => {
       const lids = [...new Set([live.a.lid, live.b.lid])];
+      const anyBB = lids.some(l => live.bb?.[l]?.isBestBall);
+      if (anyBB && typeof DLRPlayers !== "undefined") await DLRPlayers.load().catch(() => {});
       const out = {};
       await Promise.all(weeks.map(async wk => {
         const byLid = {};
@@ -16012,7 +16030,8 @@ Good luck this season!
             byLid[lid] = r.ok ? (await r.json()) : [];
           } catch(e) { byLid[lid] = []; }
         }));
-        out[wk] = { a: rowFor(byLid[live.a.lid], live.a.teamId), b: rowFor(byLid[live.b.lid], live.b.teamId) };
+        out[wk] = { a: _bestBallRow(rowFor(byLid[live.a.lid], live.a.teamId), live.bb?.[live.a.lid]),
+                    b: _bestBallRow(rowFor(byLid[live.b.lid], live.b.teamId), live.bb?.[live.b.lid]) };
       }));
       weekData = out;
     };
@@ -20270,7 +20289,15 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
       const lid = String(lc.leagueId || lc.league_id || "");
       if (lid) _poBBMap[lid] = { isBestBall: !!lc.isBestBall, rosterPositions: lc.rosterPositions || [] };
     });
-    let _poPlayersLoaded = false;
+    // Shared promise: every concurrent fetch awaits the same player-DB load.
+    // (A boolean flag let the first fetch load it while the other leagues
+    // raced ahead with no positions → empty best-ball lineups scored 0.)
+    let _poPlayersReady = null;
+    const _ensurePlayers = () => {
+      if (!_poPlayersReady) _poPlayersReady = (typeof DLRPlayers !== "undefined")
+        ? DLRPlayers.load().catch(() => {}) : Promise.resolve();
+      return _poPlayersReady;
+    };
 
     // Live team score for one Sleeper matchup row. Sleeper's top-level
     // `points` isn't reliable mid-week (best-ball leagues keep a placeholder
@@ -20280,10 +20307,8 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
     //   normal    → sum of players_points for the set starters
     const _liveTeamPoints = (m, leagueId) => {
       const pp = m.players_points || {};
-      const bb = _poBBMap[String(leagueId)];
-      if (bb?.isBestBall && bb.rosterPositions?.length && (m.players || []).length) {
-        try { return _computeBestBallLineup(bb.rosterPositions, m.players, pp, _bbPosOf).total; } catch (_) {}
-      }
+      const bbRow = _bestBallRow(m, _poBBMap[String(leagueId)]);
+      if (bbRow?._bestBall) return bbRow.points;
       const starters = (m.starters || []).filter(id => id && id !== "0");
       if (starters.length && Object.keys(pp).length) {
         return starters.reduce((sum, id) => sum + (Number(pp[id]) || 0), 0);
@@ -20301,10 +20326,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
         const r = await fetch("https://api.sleeper.app/v1/league/" + leagueId + "/matchups/" + week);
         if (!r.ok) return {};
         const data = await r.json();
-        if (!_poPlayersLoaded && _poBBMap[String(leagueId)]?.isBestBall && typeof DLRPlayers !== "undefined") {
-          _poPlayersLoaded = true;
-          await DLRPlayers.load().catch(() => {}); // _bbPosOf needs player positions
-        }
+        if (_poBBMap[String(leagueId)]?.isBestBall) await _ensurePlayers(); // _bbPosOf needs positions
         const map = {};
         (data || []).forEach(m => {
           if (m.roster_id) map[String(m.roster_id)] = Math.round(_liveTeamPoints(m, leagueId) * 100) / 100;
@@ -20331,7 +20353,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
       if (!leagueId || !week) return null;
       const rows = _weekMatchupCache[leagueId + "|" + week];
       if (!rows || !rows.length) return null;
-      const row = rows.find(r => String(r.roster_id) === String(tm.teamId));
+      const row = _bestBallRow(rows.find(r => String(r.roster_id) === String(tm.teamId)), _poBBMap[String(leagueId)]);
       if (!row || !row.starters?.length) return null;
       return {
         name: nameOverride || _displayName(tm),
@@ -20376,6 +20398,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
       const dataAway = JSON.stringify(awayData || { name: awayName || _displayName(awayTm), starters: [], sp: {}, pp: {}, players: [] });
       const live = canLive ? JSON.stringify({
         weeks: wkList,
+        bb: { [String(homeLid)]: _poBBMap[String(homeLid)] || null, [String(awayLid)]: _poBBMap[String(awayLid)] || null },
         a: { name: homeName || _displayName(homeTm), teamId: String(homeTm.teamId), lid: String(homeLid) },
         b: { name: awayName || _displayName(awayTm), teamId: String(awayTm.teamId), lid: String(awayLid) }
       }) : "";
