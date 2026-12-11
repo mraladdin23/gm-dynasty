@@ -2367,6 +2367,8 @@
       if (showChamps) tabs.push({id:"league_champs", label:"🏅 League Champs"});
 
       let _tab = tabs[0].id;
+      // Live H2H bracket: open on the bracket itself
+      if (mode === "h2h_bracket" && po.h2hLive) _tab = "bracket";
 
       const _tabBar = (active) => `
         <div class="trn-po-subtab-bar">
@@ -2684,7 +2686,262 @@
       };
 
       // ── Bracket view ──────────────────────────────────────
-      const _bracketView = () => {
+      // Snapshots published with h2hLive build the bracket live from Sleeper
+      // with the same rules as the admin view:
+      //  • seeds = qualifiers ordered by the seeding setting (or, if unset,
+      //    the qualification rule: qualified by points → seeded by points)
+      //  • standard layout — #1 at the very top, #2 at the very bottom
+      //  • a game is decided only after every week of its round is over
+      //  • live scores refresh every minute; best-ball leagues use the
+      //    optimal lineup
+      // Older snapshots without h2hLive fall back to the static seed view.
+      const _bracketView = () => po.h2hLive ? _liveBracketView() : _staticBracketView();
+
+      const _h2hScores = {};   // "lid|wk" -> { rosterId: pts }
+      let   _h2hNfl    = null; // { completed, live, at }
+      const _h2hGetNfl = async () => {
+        if (_h2hNfl && Date.now() - _h2hNfl.at < 60000) return _h2hNfl;
+        let completed = null, live = null;
+        try {
+          const r = await fetch("https://api.sleeper.app/v1/state/nfl");
+          const st = r.ok ? await r.json() : null;
+          if (st && typeof st.week === "number") {
+            if (Number(year) < Number(st.season)) completed = 99;
+            else if (st.season_type === "off") completed = 0;
+            else if (st.season_type === "post_season" || st.season_type === "complete") completed = 18;
+            else { completed = Math.max(0, st.week - 1); live = st.week; }
+          }
+        } catch (e) { /* unknown */ }
+        _h2hNfl = { completed, live, at: Date.now() };
+        return _h2hNfl;
+      };
+      const _BB_ELIG = {
+        QB:["QB"], RB:["RB"], WR:["WR"], TE:["TE"], K:["K"], DEF:["DEF"],
+        FLEX:["RB","WR","TE"], WRT:["WR","TE"], REC_FLEX:["WR","TE"], RB_FLEX:["RB","WR"],
+        WRRBTE:["RB","WR","TE"], WRRB:["RB","WR"], SUPER_FLEX:["QB","RB","WR","TE"],
+        SF:["QB","RB","WR","TE"], SFLEX:["QB","RB","WR","TE"], IDP_FLEX:["DL","LB","DB"], DL:["DL"], LB:["LB"], DB:["DB"]
+      };
+      // Live team score for a Sleeper matchup row (same math as the admin view)
+      const _h2hTeamPts = (m, lid) => {
+        const pp = m.players_points || {};
+        const bb = (po.bbLeagues || {})[lid];
+        const posMap = po.bbPos || {};
+        if (bb?.rosterPositions?.length && (m.players || []).length) {
+          const slots = bb.rosterPositions.filter(x => !["BN","IR","TAXI"].includes(x))
+            .map((slot, idx) => ({ idx, elig: _BB_ELIG[slot] || [slot] }))
+            .sort((a, b) => a.elig.length - b.elig.length || a.idx - b.idx);
+          const pool = m.players.map(id => ({ id, pts: +(pp[id] ?? 0), pos: String(posMap[id] || "").toUpperCase() })).filter(p => p.pos);
+          if (pool.length) {
+            const used = new Set(); let total = 0, filled = 0;
+            slots.forEach(({ elig }) => {
+              let best = null;
+              pool.forEach(p => { if (!used.has(p.id) && elig.includes(p.pos) && (!best || p.pts > best.pts)) best = p; });
+              if (best) { used.add(best.id); total += best.pts; filled++; }
+            });
+            if (filled) return total;
+          }
+        }
+        const starters = (m.starters || []).filter(id => id && id !== "0");
+        if (starters.length && Object.keys(pp).length) return starters.reduce((sum, id) => sum + (Number(pp[id]) || 0), 0);
+        return m.points || 0;
+      };
+      const _h2hFetch = async (lids, weeks, force) => {
+        const jobs = [];
+        lids.forEach(lid => weeks.forEach(w => { if (force || !_h2hScores[lid + "|" + w]) jobs.push([lid, w]); }));
+        let i = 0;
+        const worker = async () => {
+          while (i < jobs.length) {
+            const [lid, w] = jobs[i++];
+            try {
+              const r = await fetch(`https://api.sleeper.app/v1/league/${lid}/matchups/${w}`);
+              const data = r.ok ? await r.json() : [];
+              const map = {};
+              (data || []).forEach(m => { if (m.roster_id != null) map[String(m.roster_id)] = Math.round(_h2hTeamPts(m, lid) * 100) / 100; });
+              _h2hScores[lid + "|" + w] = map;
+            } catch (e) { /* shows as no score */ }
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(12, jobs.length) }, worker));
+      };
+
+      const _liveBracketView = () => {
+        const bracketSize = po.bracketSize || 8;
+        const numRounds   = Math.round(Math.log2(bracketSize));
+        const reseed      = !!po.h2hReseed;
+        const qm          = po.qualificationMethod;
+        const seedMetric  = po.seeding?.method === "pf" ? "pf"
+          : po.seeding?.method === "record" ? "record"
+          : (qm === "top_pf" || qm === "top_per_group") ? "pf" : "record";
+        const byMetric = (a, b) => seedMetric === "pf"
+          ? (b.pf || 0) - (a.pf || 0)
+          : (((b.wins||0)-(b.losses||0)) - ((a.wins||0)-(a.losses||0))) || ((b.pf||0)-(a.pf||0));
+        const field = Math.max(0, Math.min(bracketSize - byeCount, standings.filter(tm => tm.qualified).length));
+        const seeds = standings.filter(tm => tm.qualified).sort(byMetric).slice(0, field);
+        const keyOf = (tm) => tm.teamKey || ((tm.leagueName || "") + "|" + (tm.teamId || tm.teamName));
+        const seedNo = new Map(seeds.map((tm, i) => [keyOf(tm), i + 1]));
+
+        const wprFor = (ri) => po.h2hRounds?.length > ri ? (po.h2hRounds[ri].weeksPerRound || 1)
+          : po.h2hRoundWeeks?.length > ri ? (po.h2hRoundWeeks[ri] || 1) : (po.h2hWeeksPerRound || 1);
+        const blendFor = (ri) => po.h2hRounds?.length > ri ? (po.h2hRounds[ri].blend || null) : null;
+        const roundStart = (ri) => { if (!sw) return null; let w = sw; for (let r = 0; r < ri; r++) w += wprFor(r); return w; };
+        const rName = (ri, tot) => ri===tot-1?"🏆 Championship":ri===tot-2?"Semifinals":ri===tot-3?"Quarterfinals":`Round ${ri+1}`;
+
+        const wrapId = "pub-h2h-live";
+        const draw = async (force) => {
+          const wrap = document.getElementById(wrapId);
+          if (!wrap) return;
+          const nfl = await _h2hGetNfl();
+          const completed = nfl.completed;
+          const lids = [...new Set(seeds.map(tm => tm.leagueId).filter(Boolean))];
+          const weeks = [];
+          for (let ri = 0; ri < numRounds; ri++) {
+            const s0 = roundStart(ri);
+            if (s0 == null) continue;
+            for (let k = 0; k < wprFor(ri); k++) {
+              const w = s0 + k;
+              if (completed != null && w <= completed + 1) weeks.push(w); // played or in progress
+            }
+          }
+          const liveWeeks = weeks.filter(w => completed == null || w > completed);
+          await _h2hFetch(lids, weeks.filter(w => !liveWeeks.includes(w)), false);
+          await _h2hFetch(lids, liveWeeks, !!force);
+
+          const score = (tm, ri) => {
+            const s0 = roundStart(ri);
+            if (!tm || s0 == null || !tm.leagueId) return null;
+            let total = 0, found = 0;
+            for (let k = 0; k < wprFor(ri); k++) {
+              const v = _h2hScores[tm.leagueId + "|" + (s0 + k)]?.[String(tm.teamId)];
+              if (v != null) { total += v; found++; }
+            }
+            if (!found) return null;
+            const bl = blendFor(ri);
+            if (bl?.enabled) {
+              const avg = (tm.pf || 0) / Math.max(1, (sw || 1) - 1);
+              const w = (bl.weight ?? 30) / 100;
+              return bl.mode === "additive" ? total + avg * w : total * (1 - w) + avg * w;
+            }
+            return total;
+          };
+          const roundOver = (ri) => { const s0 = roundStart(ri); return s0 != null && completed != null && completed >= s0 + wprFor(ri) - 1; };
+          const mk = (a, b, ri) => {
+            const bye = ri === 0 && !!a !== !!b;
+            const sa = a && !bye ? score(a, ri) : null, sb = b && !bye ? score(b, ri) : null;
+            let winner = null;
+            if (bye) winner = a || b;
+            else if (a && b && sa != null && sb != null && roundOver(ri)) {
+              // Higher score wins; exact tie → higher seed
+              winner = sa > sb ? a : sb > sa ? b : ((seedNo.get(keyOf(a)) || 999) <= (seedNo.get(keyOf(b)) || 999) ? a : b);
+            }
+            return { a, b, sa, sb, winner, bye };
+          };
+          const topSeeds = (n) => { let o = [1]; while (o.length < n) { const m = o.length * 2; o = o.flatMap((x, i) => i % 2 === 0 ? [x, m + 1 - x] : [m + 1 - x, x]); } return o; };
+          const pairs = (n) => topSeeds(n / 2).map(hi => [hi, n + 1 - hi]);
+
+          const bracket = [pairs(bracketSize).map(([hi, lo]) => mk(seeds[hi - 1] || null, seeds[lo - 1] || null, 0))];
+          for (let ri = 1; ri < numRounds; ri++) {
+            const prev = bracket[ri - 1], winners = prev.map(m => m.winner);
+            let ps;
+            if (reseed && winners.every(Boolean)) {
+              const pool = [...winners].sort((x, y) => (seedNo.get(keyOf(x)) || 999) - (seedNo.get(keyOf(y)) || 999));
+              ps = pairs(pool.length).map(([hi, lo]) => [pool[hi - 1], pool[lo - 1]]);
+            } else if (reseed) ps = Array.from({ length: prev.length / 2 }, () => [null, null]);
+            else ps = Array.from({ length: prev.length / 2 }, (_, k) => [winners[2*k] || null, winners[2*k+1] || null]);
+            bracket.push(ps.map(([a, b]) => mk(a, b, ri)));
+          }
+          const state = (ri) => {
+            const s0 = roundStart(ri);
+            if (bracket[ri].every(m => m.winner)) return "final";
+            if (ri > 0 && bracket[ri - 1].some(m => !m.winner)) return "waiting";
+            if (s0 == null || completed == null) return "upcoming";
+            if (completed >= s0 + wprFor(ri) - 1) return "final";
+            if (completed >= s0 - 1) return "live";
+            return "upcoming";
+          };
+          const cur = bracket.findIndex(r => r.some(m => !m.winner));
+
+          // Canvas (same layout as the World Cup bracket)
+          const cardH = 44, pairG = 8, nr = bracket.length;
+          const centreR0 = (mi) => Math.floor(mi/2) * (2*cardH + 3*pairG) + (mi%2)*(cardH+pairG) + cardH/2;
+          const centreOf = (ri, mi) => ri === 0 ? centreR0(mi) : (centreOf(ri-1, 2*mi) + centreOf(ri-1, 2*mi+1)) / 2;
+          const topOf = (ri, mi) => Math.round(centreOf(ri, mi) - cardH/2);
+          const colH = (ri, n) => n === 0 ? cardH : topOf(ri, n-1) + cardH;
+          const connGap = (ri, mi) => Math.abs(centreOf(ri, mi) - centreOf(ri, mi % 2 === 0 ? mi+1 : mi-1));
+          const label = (tm, bye) => tm ? `(${seedNo.get(keyOf(tm)) || "?"}) ${tm.displayName || tm.teamName || "—"}` : (bye ? "BYE" : "");
+
+          const cols = bracket.map((rnd, ri) => {
+            const s0 = roundStart(ri), w = wprFor(ri);
+            const wTag = s0 ? `<span class="trn-po-week-tag" style="font-size:.68rem">${w > 1 ? `Wks ${s0}–${s0+w-1}` : `Wk ${s0}`}</span>` : "";
+            const st = state(ri);
+            const stTag = st === "live" ? ` <span title="In progress">🔴</span>` : st === "final" ? ` <span style="opacity:.6;font-size:.7rem">Final</span>` : "";
+            const cards = rnd.map((m, mi) => {
+              const winA = !!m.winner && m.winner === m.a && !m.bye;
+              const winB = !!m.winner && m.winner === m.b && !m.bye;
+              const row = (tm, sc, isWin, isLoss) => {
+                const nm = label(tm, m.bye);
+                return `<div class="trn-wc-bteam ${!nm ? "trn-wc-bt--tbd" : isWin ? "trn-wc-bt--win" : isLoss ? "trn-wc-bt--loss" : ""}">
+                  <span class="trn-wc-bteam-name" title="${esc(nm)}">${esc(nm || "TBD")}</span>
+                  ${sc != null ? `<span class="trn-wc-bteam-score">${sc.toFixed(1)}</span>` : ""}
+                </div>`;
+              };
+              const n = rnd.length, isTop = mi % 2 === 0;
+              const hasSib = (isTop && mi + 1 < n) || !isTop;
+              const connCls = ri < nr - 1 && hasSib ? (isTop ? "trn-wc-card--conn-top" : "trn-wc-card--conn-bot") : "";
+              return `<div class="trn-wc-card ${connCls}" style="position:absolute;top:${topOf(ri, mi)}px;left:0;right:0;--wc-gap:${hasSib ? connGap(ri, mi) : 0}px">
+                ${row(m.a, m.sa, winA, winB)}<div class="trn-wc-card-divider"></div>${row(m.b, m.sb, winB, winA)}
+              </div>`;
+            }).join("");
+            return `<div class="trn-wc-col" data-ri="${ri}">
+              <div class="trn-wc-col-header">${rName(ri, nr)} ${wTag}${stTag}</div>
+              <div class="trn-wc-col-cards" style="position:relative;height:${colH(ri, rnd.length)}px">${cards}</div>
+            </div>`;
+          }).join("");
+          const champ = bracket[nr - 1]?.[0]?.winner;
+          const champCol = `<div class="trn-wc-col trn-wc-col--champ">
+            <div class="trn-wc-col-header">🏆 Champion</div>
+            <div class="trn-wc-col-cards" style="display:flex;align-items:center;height:100%">
+              <div class="trn-wc-card trn-wc-card--champion"><div class="trn-wc-bteam trn-wc-bt--champ">
+                <span class="trn-wc-bteam-name">${esc(champ ? (champ.displayName || champ.teamName) : "TBD")}</span>
+              </div></div>
+            </div>
+          </div>`;
+          const curNote = cur >= 0
+            ? ` · <strong>${rName(cur, nr)}: ${{ live: "🔴 in progress — scores update every minute", final: "final", upcoming: `starts Week ${roundStart(cur) ?? "?"}`, waiting: "waiting on previous round" }[state(cur)]}</strong>`
+            : " · <strong>Complete</strong>";
+          const seedRows = seeds.map((tm, i) => `<div class="trn-po-seed-row ${i < byeCount ? "trn-po-seed-row--bye" : ""}">
+              <span class="trn-po-seed-num">#${i+1}</span>
+              <span class="trn-po-seed-name">${_name(tm)}</span>
+              <span class="trn-po-seed-league">${esc(tm.leagueName||"")}</span>
+              <span class="trn-po-seed-record">${tm.wins??0}–${tm.losses??0}</span>
+              <span class="trn-po-seed-pf">${(tm.pf||0).toFixed(1)} pts</span>
+              ${i < byeCount ? `<span class="trn-po-badge trn-po-badge--bye">BYE</span>` : ""}
+            </div>`).join("");
+
+          wrap.innerHTML = `
+            <div class="trn-po-bracket-note">
+              ${bracketSize}-team bracket${byeCount ? ` · ${byeCount} first-round bye${byeCount !== 1 ? "s" : ""}` : ""}
+              · Seeded by ${seedMetric === "pf" ? "Points For" : "Record"}${reseed ? " · Reseeds each round" : ""}${curNote}
+            </div>
+            <div class="trn-wc-bracket-wrap"><div class="trn-wc-bracket">${cols}${champCol}</div></div>
+            <div class="trn-po-seed-list" style="margin-top:var(--space-4)">
+              <div class="trn-po-section-title">Seedings${reseed ? " (initial)" : ""}</div>${seedRows}
+            </div>`;
+
+          // Refresh every minute while any round is in progress
+          if (bracket.some((_, ri) => state(ri) === "live")) {
+            setTimeout(() => {
+              if (document.getElementById(wrapId) !== wrap) return;
+              if (document.hidden) { setTimeout(() => draw(true), 60000); return; }
+              draw(true);
+            }, 60000);
+          }
+        };
+        setTimeout(() => draw(false), 0);
+        return `<div id="${wrapId}"><div class="trn-po-container" style="padding:var(--space-3) 0;color:var(--color-text-dim);font-size:.85rem">⏳ Loading bracket and live scores…</div></div>`;
+      };
+
+      // ── Bracket view (legacy static snapshot) ─────────────
+      const _staticBracketView = () => {
         const bracketSize = po.bracketSize||8;
         const seeds = standings.slice(0,bracketSize);
         const numRounds = Math.log2(bracketSize);

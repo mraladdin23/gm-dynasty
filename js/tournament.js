@@ -23227,6 +23227,18 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
         h2hRounds:        mode==="h2h_bracket" ? (po.h2hRounds||null)        : null,
         h2hReseed:        mode==="h2h_bracket" ? (po.h2hReseed||null)        : null,
         seeding: po.seeding||null, byes: po.byes||null,
+        // H2H Bracket: the public page builds the bracket live from Sleeper
+        // (same seeding / slot order / week-completion rules as the admin
+        // view) instead of a frozen snapshot. It needs these extra settings.
+        ...(mode === "h2h_bracket" ? {
+          h2hLive:             true,
+          qualificationMethod: po.qualification?.method || null,
+          tieHandling:         po.tieHandling || null,
+          // Best-ball leagues → roster slots, so live scores use the optimal lineup
+          bbLeagues: Object.fromEntries(Object.entries(_poBBMap)
+            .filter(([, v]) => v?.isBestBall && v.rosterPositions?.length)
+            .map(([lid, v]) => [lid, { rosterPositions: v.rosterPositions }]))
+        } : {}),
         recognizeLeagueChampions: !!(po.recognizeLeagueChampions),
         leagueChamps,
         weeklyScores,
@@ -23630,6 +23642,31 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
 
         const snapshot = _buildPlayoffSnapshot();
         snapshot.computedRounds = _computedRounds;
+        // H2H best ball: publish a slim playerId → position map for players on
+        // qualifier rosters in best-ball leagues. The public page has no player
+        // database, and positions are needed to build the optimal lineup.
+        if (mode === "h2h_bracket" && Object.keys(snapshot.bbLeagues || {}).length) {
+          try {
+            if (btn) btn.textContent = "Player positions…";
+            if (typeof DLRPlayers !== "undefined") await DLRPlayers.load().catch(() => {});
+            const want = {}; // lid -> Set(rosterId)
+            (snapshot.standings || []).forEach(tm => {
+              if (tm.qualified && snapshot.bbLeagues[tm.leagueId]) (want[tm.leagueId] = want[tm.leagueId] || new Set()).add(String(tm.teamId));
+            });
+            const bbPos = {};
+            await Promise.all(Object.entries(want).map(async ([lid, rids]) => {
+              try {
+                const r = await fetch(`https://api.sleeper.app/v1/league/${lid}/rosters`);
+                const rosters = r.ok ? await r.json() : [];
+                (rosters || []).forEach(ro => {
+                  if (!rids.has(String(ro.roster_id))) return;
+                  (ro.players || []).forEach(pid => { const pos = _bbPosOf(pid); if (pos) bbPos[pid] = pos; });
+                });
+              } catch (e) { /* that league falls back to Sleeper's own lineup */ }
+            }));
+            snapshot.bbPos = bbPos;
+          } catch (e) { console.warn("[Publish] best-ball positions skipped:", e.message); }
+        }
         // Include decathlon config in snapshot so public site has method/ptsTable/leagueConfig
         if (mode === "decathlon") {
           snapshot.decathlon = po.decathlon || {};
