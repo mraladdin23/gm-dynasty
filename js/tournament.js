@@ -4925,12 +4925,20 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
       const ew  = parseInt(eEl?.dataset.raw)||null;
       if (sw&&ew&&ew<sw) { showToast("End week must be ≥ start week","error"); return; }
       try {
-        const prevSw = _tournaments[tid]?.meta?.playoffStartWeek || null;
+        const prevSw = _poLocal().startWeek || null;
         await _poSave({ startWeek:sw, endWeek:ew });
-        await _tMetaRef(tid).update({ playoffStartWeek: sw });
+        // meta copy is a fallback only — don't let a failed write here (e.g.
+        // a sub-admin without meta write access) block the save or re-sync.
+        try { await _tMetaRef(tid).update({ playoffStartWeek: sw }); }
+        catch (e) { console.warn("[Weeks] meta.playoffStartWeek not updated:", e.message); }
         Object.assign(_poLocal(), { startWeek:sw, endWeek:ew });
         if (_tournaments[tid]?.meta) _tournaments[tid].meta.playoffStartWeek = sw;
-        if ((sw || null) !== prevSw) {
+        // Re-sync when the week changed OR when stored standings were built
+        // with a different range (e.g. an earlier save that didn't sync).
+        const staleCache = Object.values(_tournaments[tid]?.standingsCache || {}).some(lc =>
+          String(lc.year) === String(_activePoYear) && (lc.platform || "sleeper") === "sleeper"
+          && (lc.syncedStartWeek ?? null) !== (sw || null));
+        if ((sw || null) !== prevSw || staleCache) {
           // Standings are a stored snapshot from the last sync — saving the
           // week alone never changed them, so the old regular-season range
           // kept showing. Re-sync now with the new range.
@@ -9561,6 +9569,16 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
   // _autoSyncStandingsIfStale above), rather than the admin explicitly
   // clicking the Sync Standings button — the actual sync/write behavior is
   // identical either way.
+  // Playoff start week for a given season. The year's Playoff Settings value
+  // (playoffs/{year}/startWeek — what the settings panel shows) wins; the
+  // tournament-wide meta.playoffStartWeek is only a fallback. Sync used to
+  // read meta alone, so if the meta write didn't land, the panel showed the
+  // new week while standings kept being built with the old one.
+  function _syncStartWeekFor(t, year) {
+    const yr = String(year || "");
+    return (yr && t.playoffs?.[yr]?.startWeek) || t.meta?.playoffStartWeek || null;
+  }
+
   async function _syncStandings(tid, t, yearFilter, silent = false) {
     const batches = t.leagues || {};
     const isBatch = (v) => v && typeof v === "object" && v.leagues !== undefined;
@@ -9592,7 +9610,7 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
         // CURRENT playoff start week. Otherwise changing the start week
         // (= where the regular season ends) never took effect for leagues
         // already marked complete — their old week range stayed forever.
-        const sameWeeks   = (cacheEntry?.syncedStartWeek ?? null) === (t.meta?.playoffStartWeek || null)
+        const sameWeeks   = (cacheEntry?.syncedStartWeek ?? null) === _syncStartWeekFor(t, leagueYear)
                             || (batch.platform && batch.platform !== "sleeper");
         const isComplete  = cacheEntry?.leagueStatus === "complete" && sameWeeks;
         const isPriorYear = leagueYear < currentYear;
@@ -9647,7 +9665,8 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
     const medianWins = !!(t.meta?.medianWins);
     await Promise.allSettled(sleepers.map(async (l) => {
       try {
-        const data = await _fetchSleeperStandings(l.leagueId, playoffWeek, completedWeek);
+        const lgStartWeek = _syncStartWeekFor(t, l.year);
+        const data = await _fetchSleeperStandings(l.leagueId, lgStartWeek, completedWeek);
         if (data) {
           let { teams, weeklyScores, leagueStatus, playoffWinnerRosterId, isBestBall, rosterPositions } = data;
           if (medianWins && weeklyScores) {
@@ -9674,7 +9693,7 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
             if (regChamp) champion = { ...regChamp, isPlayoffChampion: false };
           }
           cacheUpdates[ck(l)] = { ...l, teams, leagueStatus: leagueStatus||"", champion, lastSynced: Date.now(), isBestBall: !!isBestBall, rosterPositions: rosterPositions || [],
-            syncedStartWeek: playoffWeek || null }; // which week range these W/L/PF cover
+            syncedStartWeek: lgStartWeek || null }; // which week range these W/L/PF cover
         }
       } catch(e) { console.warn("[Standings] Sleeper", l.leagueId, e.message); }
       done++; setP(`Syncing${yearLabel} ${done}/${total}…`);
@@ -25841,6 +25860,31 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
     diagnoseDivisionJoin,
     diagPerf,
     rebuildTournamentIndex,
+    // Console: open the tournament, then DLRTournament.diagnoseStandingsWeeks()
+    diagnoseStandingsWeeks: async (year) => {
+      const tid = _activeTournamentId;
+      if (!tid) { console.log("Open the tournament first."); return; }
+      const t = (await _tRef(tid).once("value")).val() || {};
+      const yr = String(year || _tournamentYear || new Date().getFullYear());
+      const sw = _syncStartWeekFor(t, yr);
+      console.group(`[diagnoseStandingsWeeks] ${t.meta?.name || tid} — ${yr}`);
+      console.log("meta.playoffStartWeek:", t.meta?.playoffStartWeek ?? "(not set)");
+      console.log(`playoffs/${yr}/startWeek:`, t.playoffs?.[yr]?.startWeek ?? "(not set)");
+      console.log("Sync will use start week:", sw, sw ? `→ counts Weeks 1–${sw - 1}` : "→ no start week: uses Sleeper's own W/L (full league regular season)");
+      console.log("Median wins:", !!t.meta?.medianWins, t.meta?.medianWins ? "(each week counts twice)" : "");
+      const rows = [];
+      Object.entries(t.standingsCache || {}).forEach(([k, lc]) => {
+        if (String(lc.year) !== yr) return;
+        const games = Math.max(0, ...(lc.teams || []).map(tm => (tm.wins||0)+(tm.losses||0)+(tm.ties||0)));
+        rows.push({ league: lc.leagueName || k, platform: lc.platform || "sleeper", maxGames: games,
+          syncedStartWeek: lc.syncedStartWeek ?? "(before fix)", status: lc.leagueStatus || "",
+          lastSynced: lc.lastSynced ? new Date(lc.lastSynced).toLocaleString() : "never",
+          stale: (lc.platform || "sleeper") === "sleeper" && (lc.syncedStartWeek ?? null) !== sw ? "⚠️ needs re-sync" : "" });
+      });
+      console.table(rows);
+      console.groupEnd();
+      return rows;
+    },
     // Console: open a tournament's Playoffs tab first, then run this.
     diagnosePlayoffs: async () => {
       if (!_lastPlayoffDiag) { console.log("Open a tournament's Playoffs tab first."); return; }
