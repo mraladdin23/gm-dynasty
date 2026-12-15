@@ -3323,7 +3323,7 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
   }
 
   // Points-round row
-  function _prRoundRowHTML(round, idx, total) {
+  function _prRoundRowHTML(round, idx, total, finalLabel = "🏆 Championship", roundLabel = "Round") {
     const advMethod  = round.advanceMethod || "count";
     const advCount   = round.advanceCount  || 4;
     const advPct     = round.advancePct    || 50;
@@ -3334,7 +3334,7 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
     return `
       <div class="trn-pr-round-row" data-round-idx="${idx}">
         <div class="trn-pr-round-header">
-          <span class="trn-pr-round-label">${isFinal ? "🏆 Championship" : `Round ${idx+1}`}</span>
+          <span class="trn-pr-round-label">${isFinal ? finalLabel : `${roundLabel} ${idx+1}`}</span>
           ${!isFinal ? `<button class="trn-pr-round-remove btn-secondary btn-xs" data-round-idx="${idx}">✕</button>` : ""}
         </div>
         <div class="trn-pr-round-body">
@@ -3814,6 +3814,15 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
     };
     const totals = _runTotals(qualSteps);
 
+    // Consolation bracket config (teams that don't qualify)
+    const cons      = po.consolation || {};
+    const consOn    = !!cons.enabled;
+    const consSaved = !!(cons.rounds && cons.rounds.length);
+    const consRounds = consSaved ? cons.rounds : [
+      { advanceMethod:"count", advanceCount:2, scope:"overall", blend:{ enabled:true, mode:"additive", weight:30 } },
+      { advanceMethod:"count", advanceCount:0, scope:"overall", blend:{ enabled:true, mode:"additive", weight:30 } }
+    ];
+
     const pr = po.pointsRounds || {};
     const prRounds = (pr.rounds && pr.rounds.length) ? pr.rounds : [
       { advanceMethod:"count", advanceCount:4, blend:null },
@@ -4044,7 +4053,7 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
               </div>
             </span>
           </div>
-          <div class="trn-detail-row" id="trn-bye-method-row" ${byeType!=="none"?"":'style="display:none"'}>
+          <div class="trn-detail-row" id="trn-bye-method-row" ${byeType!=="none"&&byeType!=="manual"?"":'style="display:none"'}>
             <span style="display:flex;align-items:center;gap:5px">Bye Eligibility Ranked By
               <button class="trn-help-btn" title="How to rank qualified teams to determine who earns a bye. Independent of the seeding method.">?</button>
             </span>
@@ -4053,10 +4062,14 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
                 style="font-size:.82rem;padding:3px 6px;border:1px solid var(--color-border);border-radius:var(--radius-sm);background:var(--color-surface);color:var(--color-text)">
                 <option value="record" ${byeMethod==="record"?"selected":""}>H2H Record (wins, then PF)</option>
                 <option value="pf"     ${byeMethod==="pf"?"selected":""}>Points For (total PF)</option>
+                <option value="record_plus_pf" ${byeMethod==="record_plus_pf"?"selected":""}>Best Record + Top Scorer (same team → next-best record)</option>
               </select>
             </span>
           </div>
-          <div class="trn-detail-row" id="trn-bye-count-row" ${byeType!=="none"?"":'style="display:none"'}>
+          <div class="trn-detail-row" id="trn-bye-manual-note" ${byeType==="manual"?"":'style="display:none"'}>
+            <span style="font-size:.8rem;color:var(--color-text-dim)">Pick the bye teams on <strong>Playoffs → 📊 Standings</strong>: click ☆ next to a qualified team to give it a bye.</span>
+          </div>
+          <div class="trn-detail-row" id="trn-bye-count-row" ${byeType!=="none"&&byeType!=="manual"?"":'style="display:none"'}>
             <span>Number of Byes
               <span class="trn-bye-scope-label" id="trn-bye-count-scope-label">
                 ${byeScope==="overall"?"(overall)":byeScope==="conference"?"(per conference)":"(per division)"}
@@ -4065,7 +4078,7 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
             <span><input type="number" id="trn-bye-count" min="1" max="9999" value="${byeCount}"
               style="width:72px;font-size:.82rem;padding:2px 6px;border:1px solid var(--color-border);border-radius:var(--radius-sm);background:var(--color-surface);color:var(--color-text);text-align:center" /></span>
           </div>
-          <div class="trn-detail-row" id="trn-bye-scope-row" ${byeType!=="none"?"":'style="display:none"'}>
+          <div class="trn-detail-row" id="trn-bye-scope-row" ${byeType!=="none"&&byeType!=="manual"?"":'style="display:none"'}>
             <span style="display:flex;align-items:center;gap:5px">Bye Scope
               <button class="trn-help-btn" title="Overall = top N across all qualified teams. Per Division = top N from each division (most common for BOTS-style). Per Conference = top N from each conference.">?</button>
             </span>
@@ -4459,6 +4472,31 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
             <div class="trn-rounds-actions" style="margin-top:var(--space-3)">
               <button class="btn-primary btn-sm" id="trn-wc-save-schedule">💾 Save Schedule</button>
             </div>`}
+        ${(mode==="points_rounds"||mode==="h2h_bracket"||mode==="custom_rounds") ? `
+        <div class="trn-cons-block" style="margin-top:var(--space-5);padding-top:var(--space-4);border-top:1px solid var(--color-border)">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:var(--space-2);flex-wrap:wrap">
+            <span class="trn-pc-row-label" style="margin:0">🥉 Consolation Bracket</span>
+            <div class="trn-yn-toggle">
+              <button class="trn-yn-btn ${consOn?"":"trn-yn-btn--active"}" id="trn-cons-off">Off</button>
+              <button class="trn-yn-btn ${consOn?"trn-yn-btn--active":""}" id="trn-cons-on">On</button>
+            </div>
+          </div>
+          <div class="trn-section-help" style="margin-top:var(--space-2)">
+            Teams that don't qualify play their own points-advancement bracket, starting at the Playoff Start Week.
+            Scored like Points Rounds: the week's points, plus the season-average bonus if you turn it on.
+            Each round locks once its games are final, and Consolation tabs appear on the Playoffs page.
+          </div>
+          <div id="trn-cons-editor" ${consOn?"":'style="display:none"'}>
+            ${consSaved ? "" : `<div style="font-size:.78rem;color:var(--color-warning,#f59e0b);margin:var(--space-2) 0">Not saved yet — adjust the rounds below and click Save Consolation.</div>`}
+            <div id="trn-cons-rounds-list" class="trn-rounds-list">
+              ${consRounds.map((r,i)=>_prRoundRowHTML(r,i,consRounds.length,"🥉 Consolation Final","Consolation Round")).join("")}
+            </div>
+            <div class="trn-rounds-actions">
+              <button class="btn-secondary btn-sm" id="trn-cons-add-round">+ Add Round</button>
+              <button class="btn-primary btn-sm"   id="trn-cons-save">Save Consolation</button>
+            </div>
+          </div>
+        </div>` : ""}
       </div>`;
 
     // ── Section E: Scoring Settings ───────────────────────────────────────────
@@ -5097,10 +5135,12 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
         document.getElementById(v==="top_n"?"trn-bye-topn":`trn-bye-${v}`)
           ?.classList.toggle("trn-yn-btn--active", val===v);
       });
-      const showBye = val!=="none";
+      // Manual = admin picks teams on the Standings tab, so count/rank/scope don't apply
+      const showBye = val!=="none" && val!=="manual";
       ["trn-bye-method-row","trn-bye-count-row","trn-bye-scope-row"].forEach(id => {
         document.getElementById(id)?.style.setProperty("display", showBye?"":"none");
       });
+      document.getElementById("trn-bye-manual-note")?.style.setProperty("display", val==="manual"?"":"none");
     };
     document.getElementById("trn-bye-scope-pills")?.querySelectorAll(".trn-qs-scope-pill").forEach(pill=>{
       pill.addEventListener("click", () => {
@@ -5150,7 +5190,8 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
       try {
         const updates = {
           seeding: {method:seedMethod},
-          byes: {type:byeType, count:byeType!=="none"?byeCount:0, scope:byeScope, method:byeMethod},
+          byes: {type:byeType, count:byeType!=="none"?byeCount:0, scope:byeScope, method:byeMethod,
+                 ...(_poLocal().byes?.manual ? { manual: _poLocal().byes.manual } : {})},
           bracketSize,
           h2hReseed: h2hReseed || null,
           ...(tieHandlingUpdate ? { tieHandling: tieHandlingUpdate } : {})
@@ -5245,6 +5286,68 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
         showToast("Rounds saved ✓");
       }
       catch(e) { showToast("Failed","error"); }
+    });
+
+    // ── Consolation bracket ─────────────────────────────
+    // Same round editor as Points Rounds, scoped to its own list element.
+    const consList = document.getElementById("trn-cons-rounds-list");
+    const _getConsRounds = () => Array.from(consList?.querySelectorAll(".trn-pr-round-row")||[]).map(row=>{
+      const idx=row.dataset.roundIdx;
+      const byPct=row.querySelector(`.trn-pr-adv-pct-btn[data-round-idx="${idx}"]`)?.classList.contains("trn-yn-btn--active");
+      const wpr=parseInt(row.querySelector(".trn-pr-wpr-input")?.value)||1;
+      const entry={ advanceMethod:byPct?"pct":"count", advanceCount:parseInt(row.querySelector(".trn-pr-adv-count-input")?.value)||0,
+        advancePct:parseInt(row.querySelector(".trn-pr-adv-pct-input")?.value)||50, scope:"overall", blend:_readBlend(row) };
+      if(wpr>1) entry.weeksPerRound=wpr;
+      return entry;
+    });
+    const _rebuildCons = (rounds) => { if(!consList) return; consList.innerHTML = rounds.map((r,i)=>_prRoundRowHTML(r,i,rounds.length,"🥉 Consolation Final","Consolation Round")).join(""); _wireConsEvents(); };
+    const _wireConsEvents = () => {
+      _wireBlendRow(consList);
+      // Scope toggle doesn't apply to consolation (always one pool)
+      consList?.querySelectorAll(".trn-pr-scope-overall-btn")?.forEach(btn => btn.closest(".trn-pr-advance-row")?.style.setProperty("display","none"));
+      consList?.querySelectorAll(".trn-pr-adv-count-btn,.trn-pr-adv-pct-btn").forEach(btn=>{
+        btn.addEventListener("click",()=>{
+          const idx=btn.dataset.roundIdx; const byC=btn.classList.contains("trn-pr-adv-count-btn");
+          consList.querySelector(`.trn-pr-adv-count-btn[data-round-idx="${idx}"]`)?.classList.toggle("trn-yn-btn--active",byC);
+          consList.querySelector(`.trn-pr-adv-pct-btn[data-round-idx="${idx}"]`)?.classList.toggle("trn-yn-btn--active",!byC);
+          const ci=consList.querySelector(`.trn-pr-adv-count-input[data-round-idx="${idx}"]`);
+          const pi=consList.querySelector(`.trn-pr-adv-pct-input[data-round-idx="${idx}"]`);
+          if(ci) ci.style.display=byC?"":"none"; if(pi) pi.style.display=byC?"none":"";
+        });
+      });
+      consList?.querySelectorAll(".trn-pr-round-remove").forEach(btn=>{
+        btn.addEventListener("click",()=>{ const r=_getConsRounds(); if(r.length<=1)return; r.splice(parseInt(btn.dataset.roundIdx),1); _rebuildCons(r); });
+      });
+    };
+    _wireConsEvents();
+    const _setConsToggle = (on) => {
+      document.getElementById("trn-cons-on")?.classList.toggle("trn-yn-btn--active", on);
+      document.getElementById("trn-cons-off")?.classList.toggle("trn-yn-btn--active", !on);
+      document.getElementById("trn-cons-editor")?.style.setProperty("display", on ? "" : "none");
+    };
+    document.getElementById("trn-cons-on")?.addEventListener("click", () => _setConsToggle(true));
+    document.getElementById("trn-cons-off")?.addEventListener("click", async () => {
+      _setConsToggle(false);
+      if (!_poLocal().consolation?.enabled) return;
+      try {
+        await _poSave({ "consolation/enabled": false });
+        if (_poLocal().consolation) _poLocal().consolation.enabled = false;
+        showToast("Consolation bracket turned off");
+      } catch (e) { showToast("Failed", "error"); }
+    });
+    document.getElementById("trn-cons-add-round")?.addEventListener("click",()=>{
+      const r=_getConsRounds(); const prev=r[r.length-2];
+      r.splice(r.length-1,0,{advanceMethod:"count",advanceCount:Math.max(1,(prev?.advanceCount||3)-1),scope:"overall",blend:prev?.blend||null}); _rebuildCons(r);
+    });
+    document.getElementById("trn-cons-save")?.addEventListener("click", async () => {
+      const rounds = _getConsRounds();
+      try {
+        // Path-qualified keys so locked consolation results aren't wiped
+        await _poSave({ "consolation/enabled": true, "consolation/rounds": rounds });
+        if (!_poLocal().consolation) _poLocal().consolation = {};
+        Object.assign(_poLocal().consolation, { enabled: true, rounds });
+        showToast("Consolation bracket saved ✓");
+      } catch (e) { showToast("Failed", "error"); }
     });
 
     // ── Custom Rounds ───────────────────────────────────
@@ -9517,6 +9620,46 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
   const _fbKeyEnc = (k) => String(k).replace(/[%.#$\/\[\]]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"));
   const _fbKeyDec = (k) => String(k).replace(/%([0-9A-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
   const _lockHas  = (lock, key) => !!(lock && (lock[_fbKeyEnc(key)] || lock[key]));
+
+  // Which qualifiers get a bye. Shared by the qualification calc and the
+  // Playoffs tab so both always agree. byes.method:
+  //   "record"         → top N by H2H record (wins, then PF)
+  //   "pf"             → top N by Points For
+  //   "record_plus_pf" → best record gets a bye, the highest scorer gets a
+  //                      bye; if that's the same team, the next-best record
+  //                      gets it instead. Remaining spots go by record.
+  // byes.type "manual" → exactly the teams the admin ticked on the Playoffs
+  // → Standings tab (byes.manual = { encodedTeamKey: true }).
+  function _pickByeSet(po, qualifiers, keyFn, sortFn, groupFn) {
+    const type  = po.byes?.type  || "none";
+    if (type === "manual") {
+      const picked = po.byes?.manual || {};
+      return new Set(qualifiers.map(keyFn).filter(k => _lockHas(picked, k)));
+    }
+    const raw   = type !== "none" ? (po.byes?.count || 0) : 0;
+    if (!raw) return new Set();
+    const scope  = po.byes?.scope  || "overall";
+    const method = po.byes?.method || "record";
+    const pick = (pool) => {
+      if (method === "record_plus_pf") {
+        const byRec = sortFn(pool, "record");
+        const out = byRec.slice(0, 1);
+        const topPf = sortFn(pool, "pf")[0];
+        if (topPf && out.length < raw && !out.includes(topPf)) out.push(topPf);
+        for (const tm of byRec) { if (out.length >= raw) break; if (!out.includes(tm)) out.push(tm); }
+        return out;
+      }
+      return sortFn(pool, method === "pf" ? "pf" : "record").slice(0, raw);
+    };
+    if (scope === "overall") return new Set(pick(qualifiers).map(keyFn));
+    const groups = {};
+    qualifiers.forEach(tm => { const g = groupFn(tm, scope) || "__none__"; (groups[g] = groups[g] || []).push(tm); });
+    const out = [];
+    Object.values(groups).forEach(g => out.push(...pick(g)));
+    return new Set(out.map(keyFn));
+  }
+  // Order byes / seeds by: PF only when the bye rule is PF-only, else record.
+  const _byeMetricOf = (po) => (po.byes?.method === "pf") ? "pf" : "record";
   let _poStSort = { col: null, dir: "desc" }; // Playoffs → Standings header sort
   let _nflGateFetched = false;
   let _lastPlayoffDiag = null; // set by the Playoffs tab render; see diagnosePlayoffs() // one NFL-state fetch for the playoffs gate, never a loop
@@ -17656,24 +17799,9 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
     const byeType  = po.byes?.type  || "none";
     const byeScope = po.byes?.scope || "overall";
     const byeRaw   = byeType !== "none" ? (po.byes?.count || 0) : 0;
-    const byeCount = byeRaw > 0
-      ? (byeScope === "division"   ? byeRaw * numDivisions
-       : byeScope === "conference" ? byeRaw * numConferences : byeRaw) : 0;
-    const byeMetric  = (po.byes?.method || "record") === "record" ? "record" : "pf";
-    const seededQ    = _sortByMetric([...qualifiers], byeMetric);
-    const byeSet = (() => {
-      if (!byeCount) return new Set();
-      if (byeScope === "overall") return new Set(seededQ.slice(0, byeCount).map(_teamKey));
-      const groups = {};
-      seededQ.forEach(tm => {
-        const g = _groupKey(tm, byeScope) || "__none__";
-        if (!groups[g]) groups[g] = [];
-        groups[g].push(tm);
-      });
-      const byeTeams = [];
-      Object.values(groups).forEach(g => byeTeams.push(...g.slice(0, byeRaw)));
-      return new Set(byeTeams.map(_teamKey));
-    })();
+    const byeMetric  = _byeMetricOf(po);
+    const byeSet = _pickByeSet(po, qualifiers, _teamKey, _sortByMetric, _groupKey);
+    const byeCount = byeSet.size;
 
     // Overall winner: #1 PF team for total_points; first qualifier for other modes
     const overallWinner = mode === "total_points"
@@ -19900,35 +20028,13 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
     const byeType  = po.byes?.type  || "none";
     const byeScope = po.byes?.scope || "overall";
     const byeRaw   = (byeType !== "none") ? (po.byes?.count || 0) : 0;
-    const byeCount = byeRaw > 0
-      ? (byeScope === "division"   ? byeRaw * numDivisions
-       : byeScope === "conference" ? byeRaw * numConferences
-       : byeRaw)
-      : 0;
-
     // Compute which teams have a bye — ranked by byes.method (independent of seeding method)
-    const byeMetric = (po.byes?.method || "record") === "record" ? "record" : "pf";
+    const byeMetric = _byeMetricOf(po);
     const seedMetric = po.seeding?.method === "record" ? "record" : "pf"; // bracket seeding only
     const seededQualifiers = _sortByMetric([...qualifiers], byeMetric);
-    const byeSet = (() => {
-      if (!byeCount) return new Set();
-      if (byeScope === "overall") {
-        // Top N overall
-        return new Set(seededQualifiers.slice(0, byeCount).map(_teamKey));
-      }
-      // Top byeRaw per division/conference group
-      const groups = {};
-      seededQualifiers.forEach(tm => {
-        const g = _groupKey(tm, byeScope) || "__none__";
-        if (!groups[g]) groups[g] = [];
-        groups[g].push(tm);
-      });
-      const byeTeams = [];
-      Object.values(groups).forEach(group => {
-        byeTeams.push(...group.slice(0, byeRaw));
-      });
-      return new Set(byeTeams.map(_teamKey));
-    })();
+    const byeSet = _pickByeSet(po, qualifiers, _teamKey, _sortByMetric, _groupKey);
+    // Actual number of byes (manual picks, or fewer qualifiers than spots)
+    const byeCount = byeSet.size;
 
     // ── Qualification diagnostic tool ──────────────────────
     // Call window.diagQual("partial name") in the browser console to see
@@ -20051,6 +20157,11 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
         // All group standings + matchups live in the Standings tab.
         tabs.push({ id:"wc_bracket", label:"🥊 Bracket" });
       }
+      // Consolation bracket tabs (any mode that has qualification)
+      if (po.consolation?.enabled && (po.consolation.rounds || []).length) {
+        const cr = po.consolation.rounds;
+        cr.forEach((_, i) => tabs.push({ id:`cons_${i}`, label: i === cr.length - 1 ? "🥉 Cons Final" : `🥉 Cons R${i+1}` }));
+      }
       if (po.recognizeLeagueChampions) tabs.push({ id:"league_champs", label:"🏅 League Champs" });
       if (mode === "decathlon") {
         // Decathlon replaces all other tabs with its own views
@@ -20090,6 +20201,28 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
     // ── Standings view (all modes) ───────────────────────
     const _renderStandingsView = () => {
       const sw = po.startWeek, ew = po.endWeek;
+      // Manual byes: admins click ☆ on a qualified team to give/remove a bye.
+      const _manualByes = isAdmin && (po.byes?.type || "none") === "manual";
+      const _byePick = (tm, isQ) => (!_manualByes || !isQ) ? "" : (() => {
+        const on = byeSet.has(_teamKey(tm));
+        return `<button class="btn-ghost btn-xs" data-bye-pick="${_esc(_fbKeyEnc(_teamKey(tm)))}" data-bye-on="${on ? 1 : 0}"
+          title="${on ? "Remove bye" : "Give this team a bye"}" style="margin-left:6px;padding:0 4px">${on ? "★" : "☆"}</button>`;
+      })();
+      if (_manualByes) setTimeout(() => {
+        document.querySelectorAll("#trn-po-content [data-bye-pick]").forEach(btn => {
+          btn.onclick = async () => {
+            const enc = btn.dataset.byePick, on = btn.dataset.byeOn === "1";
+            btn.disabled = true;
+            try {
+              await _tPlayoffsRef(tid, activeY).child(`byes/manual/${enc}`).set(on ? null : true);
+              po.byes = po.byes || {}; po.byes.manual = po.byes.manual || {};
+              if (on) delete po.byes.manual[enc]; else po.byes.manual[enc] = true;
+              showToast(on ? "Bye removed" : "Bye added ✓");
+              _renderPlayoffsTab(tid, t, body); // byes feed seeds, rounds and bracket
+            } catch (e) { btn.disabled = false; showToast("Could not save bye: " + e.message, "error"); }
+          };
+        });
+      }, 0);
       const elimCount = sortedTeams.length - qualifiers.length;
       const note = mode === "total_points"
         ? `Champion = highest PF${ew ? ` through Week ${ew}` : ""}.`
@@ -20174,7 +20307,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
               <td class="trn-po-num trn-po-pf">${(tm.pf || 0).toFixed(2)}</td>
               <td>${isBye ? `<span class="trn-po-badge trn-po-badge--bye">BYE</span>`
                 : isQ ? `<span class="trn-po-badge trn-po-badge--qualified">✓ Qualified</span>`
-                : `<span class="trn-po-badge" style="opacity:.6">Did Not Qualify</span>`}</td></tr>`;
+                : `<span class="trn-po-badge" style="opacity:.6">Did Not Qualify</span>`}${_byePick(tm, isQ)}</td></tr>`;
           }).join("");
           return `<tr class="trn-po-conf-head" data-conf="${_esc(c)}"><td colspan="5" style="font-weight:700;font-size:.8rem;letter-spacing:.04em;text-transform:uppercase;padding-top:var(--space-3);color:var(--color-text-dim)">${_esc(c)}</td></tr>${rows}`;
         }).join("");
@@ -20228,7 +20361,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
           </td>
           <td class="trn-po-num">${tm.wins??0}–${tm.losses??0}</td>
           <td class="trn-po-num trn-po-pf">${(tm.pf||0).toFixed(2)}</td>
-          <td>${badge}</td>
+          <td>${badge}${_byePick(tm, isQ)}</td>
         </tr>`;
       };
 
@@ -20420,7 +20553,13 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
       };
     };
 
-    const _renderPointsRound = (roundIdx) => {
+    // Factory: the same Points Rounds engine renders the championship rounds
+    // and the consolation bracket. ctx swaps the team pool, config, Firebase
+    // path for locks, element ids and labels; `po` inside is a view whose
+    // pointsRounds points at the right config.
+    const _makePointsRoundRenderer = (ctx) => {
+      const po = ctx.po, qualifiers = ctx.qualifiers, byeCount = ctx.byeCount, byeSet = ctx.byeSet;
+      return (roundIdx) => {
       const rounds = po.pointsRounds?.rounds || [];
       const round  = rounds[roundIdx];
       if (!round) return `<div class="trn-po-empty">Round not configured.</div>`;
@@ -20457,20 +20596,20 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
           return `
             <div class="trn-po-round-card ${isFinal?"trn-po-round-card--final":""}" style="margin-bottom:var(--space-3)">
               <div class="trn-po-round-header">
-                <span>${isFinal?"🏆 Championship":`Round ${roundIdx+1}`}</span>
+                <span>${isFinal?ctx.finalLbl:`${ctx.roundLbl} ${roundIdx+1}`}</span>
                 ${weekNum?`<span class="trn-po-week-tag">${wpr > 1 ? `Weeks ${weekNum}–${weekNum+wpr-1}` : `Week ${weekNum}`}</span>`:""}
               </div>
             </div>
             <div class="trn-empty">
               <div class="trn-empty-icon">⏳</div>
-              <div class="trn-empty-title">Round ${waitOn + 1} isn't complete yet</div>
-              <div class="trn-empty-sub">${isFinal ? "The championship field" : `Round ${roundIdx + 1}'s field`} is set once every Round ${waitOn + 1} game is final. Check back after Week ${(() => { let w = po.startWeek || 0; for (let i = 0; i <= waitOn; i++) w += (rounds[i].weeksPerRound || 1); return w - 1; })()}.</div>
+              <div class="trn-empty-title">${ctx.roundLbl} ${waitOn + 1} isn't complete yet</div>
+              <div class="trn-empty-sub">${isFinal ? "The championship field" : `Round ${roundIdx + 1}'s field`} is set once every ${ctx.roundLbl} ${waitOn + 1} game is final. Check back after Week ${(() => { let w = po.startWeek || 0; for (let i = 0; i <= waitOn; i++) w += (rounds[i].weeksPerRound || 1); return w - 1; })()}.</div>
             </div>`;
         }
       }
 
-      const tableId  = `trn-po-round-table-${roundIdx}`;
-      const loaderId = `trn-po-round-loader-${roundIdx}`;
+      const tableId  = `trn-po-round-table-${ctx.idp}${roundIdx}`;
+      const loaderId = `trn-po-round-loader-${ctx.idp}${roundIdx}`;
       // trn-po-col-wk/avg/blend classes only hide on mobile when blend IS active
       // (table gets class trn-po-table--blend so CSS can scope the rule)
       const headerCols = blendEnabled
@@ -20486,13 +20625,13 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
       const roundConfListSync = (!isFinal && round.scope === "conference")
         ? [...new Set(qualifiers.map(tm => tm.conference).filter(Boolean))].sort()
         : [];
-      const confFilterId = `trn-po-round-conf-${roundIdx}`;
+      const confFilterId = `trn-po-round-conf-${ctx.idp}${roundIdx}`;
 
       // Shell renders synchronously; pool/scores filled async
       const shell = `
         <div class="trn-po-round-card ${isFinal?"trn-po-round-card--final":""}">
           <div class="trn-po-round-header">
-            <span>${isFinal?"🏆 Championship":`Round ${roundIdx+1}`}</span>
+            <span>${isFinal?ctx.finalLbl:`${ctx.roundLbl} ${roundIdx+1}`}</span>
             ${weekNum?`<span class="trn-po-week-tag">${wpr > 1 ? `Weeks ${weekNum}–${weekNum+wpr-1}` : `Week ${weekNum}`}</span>`:""}
             ${!isFinal && round.scope === "conference" ? `<span class="trn-po-week-tag" title="Advance count/% below is applied separately within each conference">Per Conference</span>` : ""}
           </div>
@@ -20537,7 +20676,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
             const waitOn = Array.from({ length: roundIdx }, (_, ri) => ri).find(ri => !locks0[ri]);
             if (waitOn != null) {
               const l = document.getElementById(loaderId);
-              if (l) l.textContent = `⏳ Results aren't available until Round ${waitOn + 1} is complete. This round's field is set once every Round ${waitOn + 1} game is final.`;
+              if (l) l.textContent = `⏳ Results aren't available until ${ctx.roundLbl} ${waitOn + 1} is complete. This round's field is set once every ${ctx.roundLbl} ${waitOn + 1} game is final.`;
               return;
             }
           }
@@ -20818,14 +20957,14 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
               if (eliminatedTeams.length > 0) {
                 const elimMap = {};
                 eliminatedTeams.forEach(tm => { elimMap[_fbKeyEnc(_teamKey(tm))] = true; });
-                const writes = { [`pointsRounds/eliminations/${roundIdx}`]: elimMap };
+                const writes = { [`${ctx.path}/eliminations/${roundIdx}`]: elimMap };
                 // Deferred ties: a flat number for overall-scoped rounds, or an
                 // object keyed by conference for conference-scoped rounds.
                 const deferredToWrite = roundConfScoped ? tieResult.deferredByGroup : tieResult.deferredElimination;
                 if (deferredToWrite) {
-                  writes[`pointsRounds/deferredEliminations/${roundIdx + 1}`] = deferredToWrite;
+                  writes[`${ctx.path}/deferredEliminations/${roundIdx + 1}`] = deferredToWrite;
                 }
-                if (!t.meta?.isPrivate) {
+                if (ctx.pubMirror && !t.meta?.isPrivate) {
                   // try/catch too: Firebase throws synchronously on a bad key,
                   // which .catch() doesn't see — that's what broke the round view.
                   try {
@@ -20959,7 +21098,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
             // same reasoning as the Chopped "in danger" highlight.
             const rowStyle = (isPending && hasStarted && !isProjAdv) ? ' style="background:rgba(248,113,113,.06)"' : "";
             const badge = isChamp
-              ? `<span class="trn-po-badge trn-po-badge--champion">🏆 Champion</span>`
+              ? `<span class="trn-po-badge trn-po-badge--champion">${ctx.champBadge}</span>`
               : isByeTeam ? `<span class="trn-po-badge trn-po-badge--bye">BYE</span>`
               : isPending
                 ? (!hasStarted
@@ -21144,7 +21283,21 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
       _loadRound();
 
       return shell;
+      };
     };
+    const _renderPointsRound = _makePointsRoundRenderer({
+      po, qualifiers, byeCount, byeSet, path: "pointsRounds", idp: "",
+      roundLbl: "Round", finalLbl: "🏆 Championship", champBadge: "🏆 Champion", pubMirror: true
+    });
+    // Consolation: teams that didn't qualify, no byes, own rounds and locks
+    // (playoffs/{year}/consolation/{rounds,eliminations,deferredEliminations}).
+    if (po.consolation && !po.consolation.eliminations) po.consolation.eliminations = {};
+    const _renderConsRound = _makePointsRoundRenderer({
+      po: { ...po, pointsRounds: po.consolation || { rounds: [] } },
+      qualifiers: _sortByMetric(sortedTeams.filter(tm => !qualSet.has(_teamKey(tm))), "pf"),
+      byeCount: 0, byeSet: new Set(), path: "consolation", idp: "cons-",
+      roundLbl: "Consolation Round", finalLbl: "🥉 Consolation Final", champBadge: "🥉 Consolation Champion", pubMirror: false
+    });
 
 
     // ── H2H bracket ─────────────────────────────────────────
@@ -22479,6 +22632,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
         ? `Playoff rounds haven't been saved for ${_esc(activeY)}. Open <strong>Playoff Settings → Points Rounds</strong>, check the rounds, and click <strong>Save Rounds</strong> — the defaults shown there aren't stored until you save.`
         : "Playoff rounds haven't been set up yet. Check back soon."}</div>`;
       if (tabId.startsWith("round_"))   return _renderPointsRound(parseInt(tabId.split("_")[1]));
+      if (tabId.startsWith("cons_"))    return _renderConsRound(parseInt(tabId.split("_")[1]));
       if (tabId.startsWith("cround_"))  return _renderCustomRound(parseInt(tabId.split("_")[1]));
       if (tabId.startsWith("wcgroup_")) return _renderWCGroup(parseInt(tabId.split("_")[1]));
       return `<div class="trn-po-empty">Unknown tab.</div>`;
