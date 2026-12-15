@@ -20968,7 +20968,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
                   // try/catch too: Firebase throws synchronously on a bad key,
                   // which .catch() doesn't see — that's what broke the round view.
                   try {
-                    GMD.child(`publicTournaments/${tid}/playoffs/${activeY}/prLocks/${roundIdx}`).set(elimMap)
+                    GMD.child(`publicTournaments/${tid}/playoffs/${activeY}/${ctx.pubLockKey}/${roundIdx}`).set(elimMap)
                       .catch(e => console.warn("[Points Rounds] public lock mirror failed:", e.message));
                   } catch (e) { console.warn("[Points Rounds] public lock mirror failed:", e.message); }
                 }
@@ -21287,7 +21287,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
     };
     const _renderPointsRound = _makePointsRoundRenderer({
       po, qualifiers, byeCount, byeSet, path: "pointsRounds", idp: "",
-      roundLbl: "Round", finalLbl: "🏆 Championship", champBadge: "🏆 Champion", pubMirror: true
+      roundLbl: "Round", finalLbl: "🏆 Championship", champBadge: "🏆 Champion", pubMirror: true, pubLockKey: "prLocks"
     });
     // Consolation: teams that didn't qualify, no byes, own rounds and locks
     // (playoffs/{year}/consolation/{rounds,eliminations,deferredEliminations}).
@@ -21296,7 +21296,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
       po: { ...po, pointsRounds: po.consolation || { rounds: [] } },
       qualifiers: _sortByMetric(sortedTeams.filter(tm => !qualSet.has(_teamKey(tm))), "pf"),
       byeCount: 0, byeSet: new Set(), path: "consolation", idp: "cons-",
-      roundLbl: "Consolation Round", finalLbl: "🥉 Consolation Final", champBadge: "🥉 Consolation Champion", pubMirror: false
+      roundLbl: "Consolation Round", finalLbl: "🥉 Consolation Final", champBadge: "🥉 Consolation Champion", pubMirror: true, pubLockKey: "consLocks"
     });
 
 
@@ -23400,7 +23400,14 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
           h2hLive:             true,
           qualificationMethod: po.qualification?.method || null,
           tieHandling:         po.tieHandling || null,
-          // Best-ball leagues → roster slots, so live scores use the optimal lineup
+        } : {}),
+        // Consolation bracket: public page renders it live (same as Points Rounds)
+        ...(po.consolation?.enabled && (po.consolation.rounds || []).length ? {
+          consRounds: po.consolation.rounds,
+          consLocks:  po.consolation.eliminations || null
+        } : {}),
+        // Best-ball leagues → roster slots, so live public scores use the optimal lineup
+        ...((mode === "h2h_bracket" || mode === "points_rounds" || po.consolation?.enabled) ? {
           bbLeagues: Object.fromEntries(Object.entries(_poBBMap)
             .filter(([, v]) => v?.isBestBall && v.rosterPositions?.length)
             .map(([lid, v]) => [lid, { rosterPositions: v.rosterPositions }]))
@@ -23811,13 +23818,14 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
         // H2H best ball: publish a slim playerId → position map for players on
         // qualifier rosters in best-ball leagues. The public page has no player
         // database, and positions are needed to build the optimal lineup.
-        if (mode === "h2h_bracket" && Object.keys(snapshot.bbLeagues || {}).length) {
+        if (Object.keys(snapshot.bbLeagues || {}).length) {
           try {
             if (btn) btn.textContent = "Player positions…";
             if (typeof DLRPlayers !== "undefined") await DLRPlayers.load().catch(() => {});
             const want = {}; // lid -> Set(rosterId)
             (snapshot.standings || []).forEach(tm => {
-              if (tm.qualified && snapshot.bbLeagues[tm.leagueId]) (want[tm.leagueId] = want[tm.leagueId] || new Set()).add(String(tm.teamId));
+              // Qualifiers, plus everyone else when a consolation bracket is on
+              if ((tm.qualified || snapshot.consRounds) && snapshot.bbLeagues[tm.leagueId]) (want[tm.leagueId] = want[tm.leagueId] || new Set()).add(String(tm.teamId));
             });
             const bbPos = {};
             await Promise.all(Object.entries(want).map(async ([lid, rids]) => {
