@@ -2364,11 +2364,20 @@
         tabs.push({id:"chop_divisions", label:"Divisions"});
         tabs.push({id:"chop_championship", label:"🏆 Championship"});
       }
+      // Consolation bracket (published with the playoffs)
+      if ((po.consRounds || []).length) po.consRounds.forEach((_, i) =>
+        tabs.push({ id:`cons_${i}`, label: i === po.consRounds.length - 1 ? "🥉 Cons Final" : `🥉 Cons R${i+1}` }));
       if (showChamps) tabs.push({id:"league_champs", label:"🏅 League Champs"});
 
       let _tab = tabs[0].id;
       // Live H2H bracket: open on the bracket itself
       if (mode === "h2h_bracket" && po.h2hLive) _tab = "bracket";
+      // Live Points Rounds: once a round has locked, open on the round in play
+      if (mode === "points_rounds" && po.prLive) {
+        const locks = po.prLocks || {};
+        const cur = rounds.findIndex((_, i) => !(locks[i] ?? locks[String(i)]));
+        if (Object.keys(locks).length && cur >= 0) _tab = `round_${cur}`;
+      }
 
       const _tabBar = (active) => `
         <div class="trn-po-subtab-bar">
@@ -2684,6 +2693,302 @@
             </table>
           </div>`;
       };
+
+      // ── Live Points Rounds (snapshots published with prLive) ──────────
+      // Computes each round from the published qualifier list + round config
+      // + locked eliminations, pulling scores straight from Sleeper:
+      //   • waiting  — an earlier round hasn't finished, so this field isn't set
+      //   • upcoming — field is set, games haven't started
+      //   • live     — games in progress: Projected Advance / Projected Cut
+      //   • final    — every game in the round is over: Advances / Eliminated
+      // Conference-scoped rounds are cut and displayed per conference.
+      const _prScores = {};          // "lid|wk" -> { rosterId: pts }
+      let   _prNfl    = null;        // { completed, at }
+      const _prKey = (tm) => tm.teamKey || ((tm.leagueName || "") + "|" + (tm.teamId || tm.teamName));
+      const _prLockIn = (all, ri) => {
+        const l = (all || {})[ri] ?? (all || {})[String(ri)];
+        return (l && typeof l === "object" && Object.keys(l).length) ? l : null;
+      };
+      // Lock keys are stored encoded (league names can contain # . $ / [ ]);
+      // older locks used the raw key — accept either.
+      const _prEnc = (k) => String(k).replace(/[%.#$\/\[\]]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"));
+      const _prLockHas = (lock, key) => !!(lock && (lock[_prEnc(key)] || lock[key]));
+      const _prStart = (ri, rs) => { let w = sw || 0; for (let i = 0; i < ri; i++) w += (rs[i]?.weeksPerRound || 1); return w; };
+      const _prAdvFor = (round, size) => round.advanceMethod === "pct"
+        ? Math.round(size * (round.advancePct || 50) / 100) : (round.advanceCount || 0);
+
+      const _prGetNfl = async () => {
+        if (_prNfl && Date.now() - _prNfl.at < 60000) return _prNfl;
+        let completed = null;
+        try {
+          const r = await fetch("https://api.sleeper.app/v1/state/nfl");
+          const st = r.ok ? await r.json() : null;
+          if (st && typeof st.week === "number") {
+            if (Number(year) < Number(st.season)) completed = 99;          // a past season is fully played
+            else if (st.season_type === "off") completed = 0;
+            else if (st.season_type === "post_season" || st.season_type === "complete") completed = 18;
+            else completed = Math.max(0, st.week - 1);
+          }
+        } catch (e) { /* leave null */ }
+        _prNfl = { completed, at: Date.now() };
+        return _prNfl;
+      };
+
+      // Limited-concurrency fetch so a big tournament doesn't fire hundreds of
+      // requests at once from one visitor's browser.
+      const _prFetchWeeks = async (leagueIds, weeks, force) => {
+        const jobs = [];
+        leagueIds.forEach(lid => weeks.forEach(w => { if (force || !_prScores[lid + "|" + w]) jobs.push([lid, w]); }));
+        let i = 0;
+        const worker = async () => {
+          while (i < jobs.length) {
+            const [lid, w] = jobs[i++];
+            try {
+              const r = await fetch(`https://api.sleeper.app/v1/league/${lid}/matchups/${w}`);
+              const data = r.ok ? await r.json() : [];
+              const m = {};
+              (data || []).forEach(x => { if (x.roster_id != null) m[String(x.roster_id)] = Math.round(_h2hTeamPts(x, lid) * 100) / 100; });
+              _prScores[lid + "|" + w] = m;
+            } catch (e) { /* missing league just shows — */ }
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(12, jobs.length) }, worker));
+      };
+
+      // ctx: { rounds, locks, pool(), idp, roundLbl, finalLbl, champLbl }
+      const _makeLiveRoundView = (ctx) => (roundIdx) => {
+        const rounds = ctx.rounds;
+        const round = rounds[roundIdx];
+        if (!round) return `<div class="trn-po-empty">Round data not available.</div>`;
+        const isFinal  = roundIdx === rounds.length - 1;
+        const startWk  = _prStart(roundIdx, rounds);
+        const wpr      = round.weeksPerRound || 1;
+        const lastWk   = startWk + wpr - 1;
+        const confScoped = !isFinal && round.scope === "conference";
+        const blend = round.blend, blendEnabled = !!blend?.enabled;
+        const blendWeight = blend?.weight ?? 30, blendMode = blend?.mode || "weighted";
+        const histLabel = roundIdx === 0 ? "reg avg" : `avg (reg + ${roundIdx} playoff wk${roundIdx !== 1 ? "s" : ""})`;
+        const blendNote = !blendEnabled ? "Score = this week's points"
+          : blendMode === "weighted" ? `Score = week × ${100 - blendWeight}% + ${histLabel} × ${blendWeight}%`
+          : `Score = week pts + ${histLabel} × ${blendWeight}%`;
+        const id = `pub-live-round-${ctx.idp}${roundIdx}`;
+        const colSpan = blendEnabled ? 6 : 4;
+        const tableClass = blendEnabled ? "trn-po-table trn-po-table--blend" : "trn-po-table";
+        const headerCols = blendEnabled
+          ? `<th class="trn-po-th-num trn-po-col-wk">Wk Score</th><th class="trn-po-th-num trn-po-col-avg">Avg/Wk</th><th class="trn-po-th-num trn-po-col-blend">Blend</th>`
+          : `<th class="trn-po-th-num">Wk Score</th>`;
+        const confList = confScoped
+          ? [...new Set(ctx.pool().map(tm => tm.conference || "Unassigned"))].sort() : [];
+
+        const shell = `
+          <div class="trn-po-round-card ${isFinal ? "trn-po-round-card--final" : ""}">
+            <div class="trn-po-round-header">
+              <span>${isFinal ? ctx.finalLbl : `${ctx.roundLbl} ${roundIdx + 1}`}</span>
+              ${sw ? `<span class="trn-po-week-tag">${wpr > 1 ? `Weeks ${startWk}–${lastWk}` : `Week ${startWk}`}</span>` : ""}
+              ${confScoped ? `<span class="trn-po-week-tag">Per Conference</span>` : ""}
+              <span class="trn-po-round-meta" id="${id}-meta"></span>
+            </div>
+            <div class="trn-po-round-blend-note">${blendNote}</div>
+          </div>
+          ${confList.length > 1 ? `
+          <div style="display:flex;align-items:center;gap:var(--space-2);margin-top:var(--space-2)">
+            <label style="font-size:.82rem;font-weight:600;color:var(--color-text-dim)">Conference</label>
+            <select id="${id}-conf" class="trn-po-tab-select" style="display:inline-block;width:auto;font-size:.82rem">
+              <option value="">All Conferences (${confList.length})</option>
+              ${confList.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join("")}
+            </select>
+          </div>` : ""}
+          <div class="trn-po-table-wrap" style="margin-top:var(--space-2)">
+            <div id="${id}-msg" style="font-size:.8rem;color:var(--color-text-dim);padding:var(--space-2) 0">⏳ Loading scores…</div>
+            <div id="${id}-bye"></div>
+            <table class="${tableClass}" id="${id}" style="display:none">
+              <thead><tr><th>#</th><th>Team</th>${headerCols}<th>Status</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>`;
+
+        let byesVisible = false;
+        const load = async (force) => {
+          const msg = document.getElementById(id + "-msg");
+          const table = document.getElementById(id);
+          if (!table) return;
+          try {
+            // Field for this round: qualifiers (byes first), minus every
+            // locked elimination from earlier rounds. If an earlier round
+            // isn't locked yet, this round's field isn't known — say so.
+            const quals = ctx.pool();
+            const byeTeams = quals.filter(tm => tm.bye);
+            let pool = [...byeTeams, ...quals.filter(tm => !tm.bye)];
+            for (let ri = 0; ri < roundIdx; ri++) {
+              const lock = _prLockIn(ctx.locks, ri);
+              if (!lock) {
+                msg.textContent = `⏳ ${ctx.roundLbl} ${ri + 1} isn't complete yet — this round's field is set once every ${ctx.roundLbl} ${ri + 1} game is final.`;
+                msg.style.display = ""; table.style.display = "none";
+                return;
+              }
+              const byesHere = ri === 0 ? byeTeams.length : 0;
+              pool = [...pool.slice(0, byesHere), ...pool.slice(byesHere).filter(tm => !_prLockHas(lock, _prKey(tm)))];
+            }
+            const poolByes = roundIdx === 0 ? byeTeams.length : 0;
+
+            const nfl = await _prGetNfl();
+            const completed = nfl.completed;
+            const started   = completed != null && completed >= startWk - 1;
+            const gamesOver = completed != null && completed >= lastWk;
+            const weeks = Array.from({ length: wpr }, (_, k) => startWk + k);
+            const lids = [...new Set(pool.slice(poolByes).map(tm => tm.leagueId).filter(Boolean))];
+            if (started) await _prFetchWeeks(lids, weeks, force && !gamesOver);
+
+            const regWeeks = Math.max(1, (sw || 15) - 1);
+            const scored = pool.map((tm, i) => {
+              let wk = null;
+              if (started && tm.leagueId) {
+                let tot = 0, any = false;
+                weeks.forEach(w => { const v = _prScores[tm.leagueId + "|" + w]?.[String(tm.teamId)]; if (v != null) { tot += v; any = true; } });
+                wk = any ? tot : null;
+              }
+              const avg = (tm.pf || 0) / regWeeks;
+              const b = !blendEnabled || wk == null ? null
+                : blendMode === "weighted" ? wk * (1 - blendWeight / 100) + avg * (blendWeight / 100)
+                : wk + avg * (blendWeight / 100);
+              return { ...tm, isBye: i < poolByes, wkScore: wk, regAvgPW: avg, bScore: b,
+                       grp: confScoped ? (tm.conference || "Unassigned") : "__all__" };
+            });
+            const scoreOf = (tm) => (blendEnabled ? (tm.bScore ?? tm.wkScore) : tm.wkScore) ?? -Infinity;
+            const byes = scored.filter(tm => tm.isBye);
+            const comp = scored.filter(tm => !tm.isBye).sort((a, b) =>
+              (confScoped ? a.grp.localeCompare(b.grp) : 0) || (scoreOf(b) - scoreOf(a)) || ((b.pf || 0) - (a.pf || 0)));
+
+            // Status: locked → official. All games over → final (official once
+            // the commissioner's view locks it). Otherwise projected / not started.
+            const lock = _prLockIn(ctx.locks, roundIdx);
+            const isFinalState = !!lock || (gamesOver && comp.every(tm => tm.wkScore != null));
+            const sizes = {}; comp.forEach(tm => { sizes[tm.grp] = (sizes[tm.grp] || 0) + 1; });
+            const posInGrp = {};
+            comp.forEach(tm => {
+              const pos = posInGrp[tm.grp] = (posInGrp[tm.grp] ?? -1) + 1;
+              const target = isFinal ? 1 : _prAdvFor(round, sizes[tm.grp]);
+              const inTop = pos < target;
+              tm.hasStarted = tm.wkScore != null && tm.wkScore > 0;
+              if (lock && !isFinal) tm.state = _prLockHas(lock, _prKey(tm)) ? "out" : "adv";
+              else if (isFinalState) tm.state = inTop ? (isFinal ? "champ" : "adv") : (isFinal ? "done" : "out");
+              else if (!started || !tm.hasStarted) tm.state = "notstarted";
+              else tm.state = inTop ? "projAdv" : "projOut";
+              tm.projTop = inTop;
+            });
+
+            const advN = comp.filter(tm => tm.state === "adv").length;
+            const meta = document.getElementById(id + "-meta");
+            if (meta) meta.textContent = !started
+              ? `${comp.length} competing${poolByes ? ` · ${poolByes} byes` : ""} · starts Week ${startWk}`
+              : isFinalState && !isFinal
+                ? `${comp.length} competing · ${advN} advance · ${comp.length - advN} eliminated${lock ? "" : " (unofficial until confirmed)"}`
+                : `${comp.length} competing${poolByes ? ` · ${poolByes} byes` : ""} · ${isFinalState ? "final" : "in progress"}`;
+
+            const badge = (tm) => ({
+              champ:      `<span class="trn-po-badge trn-po-badge--champion">${ctx.champLbl}</span>`,
+              done:       ``,
+              adv:        `<span class="trn-po-badge trn-po-badge--advance">↑ Advances</span>`,
+              out:        `<span class="trn-po-badge trn-po-badge--eliminated">Eliminated</span>`,
+              notstarted: `<span class="trn-po-badge" style="opacity:.6">⏳ Not Started</span>`,
+              projAdv:    isFinal ? `<span class="trn-po-badge" style="background:rgba(74,222,128,.12);color:#4ade80">👑 Leading</span>`
+                                  : `<span class="trn-po-badge" style="background:rgba(74,222,128,.12);color:#4ade80">↑ Projected Advance</span>`,
+              projOut:    isFinal ? `` : `<span class="trn-po-badge" style="background:rgba(248,113,113,.12);color:#f87171">🔻 Projected Cut</span>`
+            })[tm.state] || "";
+            const cells = (tm) => tm.isBye
+              ? (blendEnabled ? `<td class="trn-po-num dim">—</td><td class="trn-po-num dim">—</td><td class="trn-po-num dim">—</td>` : `<td class="trn-po-num dim">—</td>`)
+              : blendEnabled
+                ? `<td class="trn-po-num trn-po-pf trn-po-col-wk">${tm.wkScore != null ? tm.wkScore.toFixed(2) : "—"}</td>
+                   <td class="trn-po-num trn-po-col-avg">${tm.regAvgPW.toFixed(2)}</td>
+                   <td class="trn-po-num trn-po-pf trn-po-col-blend">${tm.bScore != null ? tm.bScore.toFixed(2) : "—"}</td>`
+                : `<td class="trn-po-num trn-po-pf">${tm.wkScore != null ? tm.wkScore.toFixed(2) : "—"}</td>`;
+            const dconf = (tm) => confScoped ? ` data-conf="${esc(tm.grp)}"` : "";
+
+            let html = "", rank = 0;
+            byes.forEach(tm => {
+              rank++;
+              html += `<tr class="trn-po-row--bye-seed pub-bye-row"${dconf(tm)} style="display:${byesVisible ? "" : "none"}">
+                <td class="trn-po-rank">${rank}</td>
+                <td class="trn-po-team-name"><div>${_name(tm)}</div><div class="trn-st-sub trn-st-sub--league">${esc(tm.leagueName || "")}</div></td>
+                ${cells(tm)}<td><span class="trn-po-badge trn-po-badge--bye">BYE</span></td></tr>`;
+            });
+            comp.forEach((tm, i) => {
+              rank++;
+              const prev = comp[i - 1], next = comp[i + 1];
+              if (confScoped && (!prev || prev.grp !== tm.grp)) {
+                html += `<tr class="trn-po-conf-head"${dconf(tm)}><td colspan="${colSpan}" style="font-weight:700;font-size:.8rem;letter-spacing:.04em;text-transform:uppercase;padding-top:var(--space-3);color:var(--color-text-dim)">${esc(tm.grp)}</td></tr>`;
+              }
+              const rowCls = tm.state === "champ" ? "trn-po-row--champion"
+                : tm.state === "adv" ? "trn-po-row--advance"
+                : tm.state === "out" ? "trn-po-row--cut" : "";
+              const style = tm.state === "projOut" ? ' style="background:rgba(248,113,113,.06)"' : "";
+              html += `<tr class="${rowCls}"${dconf(tm)}${style}>
+                <td class="trn-po-rank">${rank}</td>
+                <td class="trn-po-team-name"><div>${_name(tm)}</div><div class="trn-st-sub trn-st-sub--league">${esc(tm.leagueName || "")}${confScoped ? "" : (tm.conference ? ` · ${esc(tm.conference)}` : "")}</div></td>
+                ${cells(tm)}<td>${badge(tm)}</td></tr>`;
+              // Cut line after the last top-N team in each group
+              const topNow = (x) => lock ? x.state === "adv" : x.projTop;
+              const lastInTop = !isFinal && started && topNow(tm) && (!next || next.grp !== tm.grp || !topNow(next));
+              if (lastInTop) {
+                const n = sizes[tm.grp];
+                const a = lock ? comp.filter(x => x.grp === tm.grp && x.state === "adv").length : _prAdvFor(round, n);
+                const label = confScoped ? `${esc(tm.grp)} — ` : "";
+                html += isFinalState
+                  ? `<tr class="trn-po-cut-row"${dconf(tm)}><td colspan="${colSpan}"><div class="trn-po-cut-divider">— ${label}Cut Line — ${a} advance · ${n - a} eliminated</div></td></tr>`
+                  : `<tr class="trn-po-cut-row"${dconf(tm)}><td colspan="${colSpan}"><div class="trn-po-cut-divider" style="border-style:dashed;opacity:.75">— ${label}Projected Cut Line — ${a} advance · ${n - a} eliminated <span style="font-weight:400">(live, not final)</span></div></td></tr>`;
+              }
+            });
+            table.querySelector("tbody").innerHTML = html;
+            table.style.display = "";
+
+            const isLive = started && !isFinalState;
+            msg.style.display = isLive || !started ? "" : "none";
+            msg.textContent = !started
+              ? `These teams are in ${ctx.roundLbl} ${roundIdx + 1}. Scores appear once Week ${startWk} games kick off.`
+              : `🔴 Live — scores refresh every 3 minutes · last updated ${new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}. Results are final once every game in the round is over.`;
+
+            // Conference filter
+            const sel = document.getElementById(id + "-conf");
+            const applyConf = () => {
+              const v = sel?.value || "";
+              table.querySelectorAll("tbody tr").forEach(tr => {
+                const inConf = !v || !tr.dataset.conf || tr.dataset.conf === v;
+                const isBye = tr.classList.contains("pub-bye-row");
+                tr.style.display = inConf && (!isBye || byesVisible) ? "" : "none";
+              });
+            };
+            if (sel && !sel.dataset.wired) { sel.dataset.wired = "1"; sel.addEventListener("change", applyConf); }
+            // Bye toggle
+            const byeBar = document.getElementById(id + "-bye");
+            if (byeBar && poolByes > 0) {
+              byeBar.innerHTML = `<button class="trn-po-bye-toggle">${byesVisible ? "▼ Hide" : "▶ Show"} ${poolByes} bye${poolByes !== 1 ? "s" : ""} (auto-advance)</button>`;
+              byeBar.querySelector("button").onclick = () => { byesVisible = !byesVisible; load(false); };
+            }
+            applyConf();
+
+            if (isLive) {
+              setTimeout(() => { if (document.getElementById(id) === table) load(true); }, 180000);
+            }
+          } catch (e) {
+            if (msg) { msg.textContent = "⚠️ Could not load round data: " + e.message; msg.style.display = ""; }
+            console.error("[Public Points Rounds]", e);
+          }
+        };
+        setTimeout(() => load(false), 0);
+        return shell;
+      };
+
+      const _liveRoundView = _makeLiveRoundView({
+        rounds, locks: po.prLocks || po.pointsRounds?.eliminations || {},
+        pool: () => standings.filter(tm => tm.qualified), idp: "",
+        roundLbl: "Round", finalLbl: "🏆 Championship", champLbl: "🏆 Champion"
+      });
+      // Consolation bracket: everyone who didn't qualify, no byes
+      const _consRoundView = _makeLiveRoundView({
+        rounds: po.consRounds || [], locks: po.consLocks || {},
+        pool: () => standings.filter(tm => !tm.qualified).map(tm => ({ ...tm, bye: false })).sort((a, b) => (b.pf || 0) - (a.pf || 0)),
+        idp: "cons-", roundLbl: "Consolation Round", finalLbl: "🥉 Consolation Final", champLbl: "🥉 Consolation Champion"
+      });
 
       // ── Bracket view ──────────────────────────────────────
       // Snapshots published with h2hLive build the bracket live from Sleeper
@@ -3294,7 +3599,10 @@
         if (tabId==="wc_bracket")   return _wcBracketView();
         if (tabId==="chop_divisions")   return _choppedDivisionsView();
         if (tabId==="chop_championship") return _choppedChampionshipView();
-        if (tabId.startsWith("round_"))  return _roundView(parseInt(tabId.split("_")[1]), false);
+        if (tabId.startsWith("round_"))  return po.prLive
+          ? _liveRoundView(parseInt(tabId.split("_")[1]))
+          : _roundView(parseInt(tabId.split("_")[1]), false);
+        if (tabId.startsWith("cons_"))   return _consRoundView(parseInt(tabId.split("_")[1]));
         if (tabId.startsWith("cround_")) return _roundView(parseInt(tabId.split("_")[1]), true);
         return `<div class="trn-po-empty">Tab not found.</div>`;
       };
