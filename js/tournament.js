@@ -9509,6 +9509,14 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
   // include weeks strictly before this one; the in-progress week's matchups
   // shouldn't affect win/loss/PF until it finishes.
   let _cachedNflState = null;
+  // Firebase keys can't contain . # $ / [ ]. Team keys are "leagueName|teamId",
+  // and league names can contain those (e.g. "#BOTS26: …"), so anything keyed
+  // by team key must be encoded before it's written. % is encoded too so the
+  // mapping is reversible. Old data written without encoding still matches,
+  // because _lockHas checks both forms.
+  const _fbKeyEnc = (k) => String(k).replace(/[%.#$\/\[\]]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"));
+  const _fbKeyDec = (k) => String(k).replace(/%([0-9A-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+  const _lockHas  = (lock, key) => !!(lock && (lock[_fbKeyEnc(key)] || lock[key]));
   let _poStSort = { col: null, dir: "desc" }; // Playoffs → Standings header sort
   let _nflGateFetched = false;
   let _lastPlayoffDiag = null; // set by the Playoffs tab render; see diagnosePlayoffs() // one NFL-state fetch for the playoffs gate, never a loop
@@ -20631,7 +20639,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
               // Use the locked record — filter out eliminated teams, keep the rest.
               // Order doesn't matter here: the next round (or this round's own
               // scoring below) re-sorts by its own week's score.
-              const survivors = compSection.filter(tm => !lockedForRound[_teamKey(tm)]);
+              const survivors = compSection.filter(tm => !_lockHas(lockedForRound, _teamKey(tm)));
               pool = [...byeSection, ...survivors];
             } else {
               // No locked record for this round yet — fall back to live simulation
@@ -20772,7 +20780,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
 
           if (lockedElims[roundIdx]) {
             // Already locked — that record is the permanent source of truth.
-            displayEliminatedKeys = new Set(Object.keys(lockedElims[roundIdx]));
+            displayEliminatedKeys = new Set(Object.keys(lockedElims[roundIdx]).map(_fbKeyDec));
           } else if (!isFinal) {
             // Same fix applied to Chopped Championship after the same bug
             // there: Sleeper returns 0 (not null) for a game that simply
@@ -20809,7 +20817,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
               const eliminatedTeams = tieResult.eliminated;
               if (eliminatedTeams.length > 0) {
                 const elimMap = {};
-                eliminatedTeams.forEach(tm => { elimMap[_teamKey(tm)] = true; });
+                eliminatedTeams.forEach(tm => { elimMap[_fbKeyEnc(_teamKey(tm))] = true; });
                 const writes = { [`pointsRounds/eliminations/${roundIdx}`]: elimMap };
                 // Deferred ties: a flat number for overall-scoped rounds, or an
                 // object keyed by conference for conference-scoped rounds.
@@ -20818,8 +20826,12 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
                   writes[`pointsRounds/deferredEliminations/${roundIdx + 1}`] = deferredToWrite;
                 }
                 if (!t.meta?.isPrivate) {
-                  GMD.child(`publicTournaments/${tid}/playoffs/${activeY}/prLocks/${roundIdx}`).set(elimMap)
-                    .catch(e => console.warn("[Points Rounds] public lock mirror failed:", e.message));
+                  // try/catch too: Firebase throws synchronously on a bad key,
+                  // which .catch() doesn't see — that's what broke the round view.
+                  try {
+                    GMD.child(`publicTournaments/${tid}/playoffs/${activeY}/prLocks/${roundIdx}`).set(elimMap)
+                      .catch(e => console.warn("[Points Rounds] public lock mirror failed:", e.message));
+                  } catch (e) { console.warn("[Points Rounds] public lock mirror failed:", e.message); }
                 }
                 _tPlayoffsRef(tid, activeY).update(writes)
                   .then(() => {
@@ -23576,7 +23588,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
               if (lockedForRound_ && Object.keys(lockedForRound_).length) {
                 // Use the locked record from when this round was actually computed —
                 // avoids re-deriving from possibly-incomplete live score data.
-                const survivors_ = compSec_.filter(tm => !lockedForRound_[_teamKey(tm)]);
+                const survivors_ = compSec_.filter(tm => !_lockHas(lockedForRound_, _teamKey(tm)));
                 pool_ = [...byeSec_, ...survivors_];
               } else {
                 const adv_ = r_.advanceMethod === "pct"
@@ -25314,7 +25326,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
       const count  = locked ? Object.keys(locked).length : 0;
       console.log(`Round ${i+1} (${i===rounds.length-1?"final":`advance ${r.advanceCount ?? r.advancePct+"%"}`}):`,
         locked ? `🔒 LOCKED — ${count} eliminated` : "⚪ not locked yet (will simulate live)");
-      if (locked && roundIdx == null) Object.keys(locked).forEach(k => console.log("   ❌", k));
+      if (locked && roundIdx == null) Object.keys(locked).forEach(k => console.log("   ❌", _fbKeyDec(k)));
     });
 
     if (roundIdx == null) {
@@ -25344,7 +25356,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
         console.groupEnd();
         return;
       }
-      const cutKeys = new Set(Object.keys(priorLocked));
+      const cutKeys = new Set(Object.keys(priorLocked).map(_fbKeyDec));
       pool = pool.filter(tm => !cutKeys.has(_teamKey(tm)));
     }
 
@@ -25405,7 +25417,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
     }
 
     const sorted     = [...known].sort((a, b) => (b.score ?? -1) - (a.score ?? -1));
-    const lockedKeys = new Set(Object.keys(targetLocked));
+    const lockedKeys = new Set(Object.keys(targetLocked).map(_fbKeyDec));
     const advCount   = pool.length - lockedKeys.size;
     // The cut line within the known-only ranking — only exact if every team's
     // score was fetched successfully. With unknowns excluded, this is an
