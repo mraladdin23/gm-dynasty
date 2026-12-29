@@ -4973,14 +4973,16 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
         if (_tournaments[tid]?.meta) _tournaments[tid].meta.playoffStartWeek = sw;
         // Re-sync when the week changed OR when stored standings were built
         // with a different range (e.g. an earlier save that didn't sync).
+        // The cutoff sync uses (Total Points: end week + 1; else start week).
+        const cut = _tournaments[tid] ? _syncStartWeekFor(_tournaments[tid], _activePoYear) : (sw || null);
         const staleCache = Object.values(_tournaments[tid]?.standingsCache || {}).some(lc =>
           String(lc.year) === String(_activePoYear) && (lc.platform || "sleeper") === "sleeper"
-          && (lc.syncedStartWeek ?? null) !== (sw || null));
+          && (lc.syncedStartWeek ?? null) !== (cut || null));
         if ((sw || null) !== prevSw || staleCache) {
           // Standings are a stored snapshot from the last sync — saving the
           // week alone never changed them, so the old regular-season range
           // kept showing. Re-sync now with the new range.
-          showToast(sw ? `Weeks saved ✓ — re-syncing standings for Weeks 1–${sw - 1}…` : "Weeks saved ✓ — re-syncing standings…");
+          showToast(cut ? `Weeks saved ✓ — re-syncing standings for Weeks 1–${cut - 1}…` : "Weeks saved ✓ — re-syncing standings…");
           _syncStandings(tid, _tournaments[tid], _activePoYear)
             .catch(e => showToast("Standings re-sync failed: " + e.message, "error"));
         } else {
@@ -9727,7 +9729,17 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
   // new week while standings kept being built with the old one.
   function _syncStartWeekFor(t, year) {
     const yr = String(year || "");
-    return (yr && t.playoffs?.[yr]?.startWeek) || t.meta?.playoffStartWeek || null;
+    const po = (yr && t.playoffs?.[yr]) || {};
+    // Total Points counts PF through the season END week, not up to a playoff
+    // start. Without this, sync fell back to Sleeper's own roster totals,
+    // which stop at Sleeper's regular season (week 14 in a league whose
+    // playoffs start week 15), so the standings froze there. Treat "week
+    // after the end week" as the cutoff so the matchup-by-matchup path runs.
+    if (po.mode === "total_points") {
+      const ew = parseInt(po.endWeek, 10);
+      if (ew > 0) return ew + 1;
+    }
+    return po.startWeek || t.meta?.playoffStartWeek || null;
   }
 
   async function _syncStandings(tid, t, yearFilter, silent = false) {
@@ -10118,6 +10130,14 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
           if (!m.matchup_id) return;
           (byMatchup[m.matchup_id] = byMatchup[m.matchup_id] || []).push(m);
         });
+        // PF counts every team's score that week, paired or not. In Sleeper's
+        // playoff weeks, teams knocked out of its bracket have no matchup_id,
+        // but their points still count toward a season-long Total Points race.
+        weekMatchups.forEach(m => {
+          if (m.roster_id == null || !m.points) return;
+          if (!stats[m.roster_id]) stats[m.roster_id] = { wins:0, losses:0, ties:0, pf:0, pa:0 };
+          stats[m.roster_id].pf += m.points;
+        });
         Object.values(byMatchup).forEach(pair => {
           if (pair.length !== 2) return;
           const [a, b] = pair;
@@ -10128,9 +10148,7 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
           if (apts === 0 && bpts === 0) return;
           if (!stats[a.roster_id]) stats[a.roster_id] = { wins:0, losses:0, ties:0, pf:0, pa:0 };
           if (!stats[b.roster_id]) stats[b.roster_id] = { wins:0, losses:0, ties:0, pf:0, pa:0 };
-          stats[a.roster_id].pf += apts;
           stats[a.roster_id].pa += bpts;
-          stats[b.roster_id].pf += bpts;
           stats[b.roster_id].pa += apts;
           if (apts > bpts) { stats[a.roster_id].wins++; stats[b.roster_id].losses++; }
           else if (bpts > apts) { stats[b.roster_id].wins++; stats[a.roster_id].losses++; }
