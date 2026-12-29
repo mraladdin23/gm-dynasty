@@ -9742,6 +9742,29 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
     return po.startWeek || t.meta?.playoffStartWeek || null;
   }
 
+  // Last week of the "season" for week pickers: Total Points runs to its
+  // end week; other modes stop the week before playoffs start.
+  function _seasonLastWeekFor(t, year) {
+    const cut = _syncStartWeekFor(t, year);
+    return cut ? cut - 1 : 17;
+  }
+  // Latest week the stored standings actually cover. Uses the throughWeek
+  // recorded at sync; older cache entries fall back to games played, which
+  // undercounts once Sleeper's own playoffs start (eliminated teams stop
+  // getting matchups, so W+L freezes at the regular-season length).
+  function _latestSyncedWeek(t, year) {
+    let latest = 0;
+    Object.values(t.standingsCache || {}).forEach(lc => {
+      if (String(lc.year) !== String(year)) return;
+      if (lc.throughWeek > latest) latest = lc.throughWeek;
+      (lc.teams || []).forEach(tm => {
+        const played = (tm.wins || 0) + (tm.losses || 0) + (tm.ties || 0);
+        if (played > latest) latest = played;
+      });
+    });
+    return latest || 1;
+  }
+
   async function _syncStandings(tid, t, yearFilter, silent = false) {
     const batches = t.leagues || {};
     const isBatch = (v) => v && typeof v === "object" && v.leagues !== undefined;
@@ -9831,7 +9854,7 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
         const lgStartWeek = _syncStartWeekFor(t, l.year);
         const data = await _fetchSleeperStandings(l.leagueId, lgStartWeek, completedWeek);
         if (data) {
-          let { teams, weeklyScores, leagueStatus, playoffWinnerRosterId, isBestBall, rosterPositions } = data;
+          let { teams, weeklyScores, leagueStatus, playoffWinnerRosterId, isBestBall, rosterPositions, throughWeek } = data;
           if (medianWins && weeklyScores) {
             const delta = _computeMedianWins(weeklyScores);
             teams = teams.map(tm => {
@@ -9856,7 +9879,8 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
             if (regChamp) champion = { ...regChamp, isPlayoffChampion: false };
           }
           cacheUpdates[ck(l)] = { ...l, teams, leagueStatus: leagueStatus||"", champion, lastSynced: Date.now(), isBestBall: !!isBestBall, rosterPositions: rosterPositions || [],
-            syncedStartWeek: lgStartWeek || null }; // which week range these W/L/PF cover
+            syncedStartWeek: lgStartWeek || null,  // which week range these W/L/PF cover
+            throughWeek: throughWeek || null };    // last week actually counted
         }
       } catch(e) { console.warn("[Standings] Sleeper", l.leagueId, e.message); }
       done++; setP(`Syncing${yearLabel} ${done}/${total}…`);
@@ -10172,7 +10196,9 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
         };
       });
       // Median wins: pass weeklyScores to allow caller to apply them
-      return { teams, weeklyScores: allWeeks, leagueStatus, playoffWinnerRosterId, isBestBall, rosterPositions };
+      // throughWeek = last week whose scores are in these totals.
+      return { teams, weeklyScores: allWeeks, leagueStatus, playoffWinnerRosterId, isBestBall, rosterPositions,
+               throughWeek: lastRegWeek };
     }
 
     // No playoff week set — fetch all weeks to compute median wins later
@@ -15182,17 +15208,8 @@ Good luck this season!
     }
 
     // Figure out available weeks from standingsCache
-    const maxRegWeek = playoffWeek ? playoffWeek - 1 : 17;
-    // Find highest synced week from standingsCache
-    let latestWeek = 1;
-    Object.values(standingsCache).forEach(lc => {
-      if (lc.year !== year) return;
-      (lc.teams || []).forEach(tm => {
-        const played = (tm.wins || 0) + (tm.losses || 0) + (tm.ties || 0);
-        if (played > latestWeek) latestWeek = played;
-      });
-    });
-    latestWeek = Math.min(latestWeek, maxRegWeek);
+    const maxRegWeek = _seasonLastWeekFor(t, year);
+    let latestWeek = Math.min(_latestSyncedWeek(t, year), maxRegWeek);
     if (!_matchupsWeek || _matchupsWeek > maxRegWeek) _matchupsWeek = latestWeek || 1;
 
     const weeks = Array.from({ length: maxRegWeek }, (_, i) => i + 1);
@@ -15544,19 +15561,8 @@ Good luck this season!
   async function _renderWeeklyMatchups(tid, t, body) {
     const year           = _standingsYear || new Date().getFullYear();
     const standingsCache = t.standingsCache || {};
-    const po             = _playoffForYear(t, year);
-    const playoffWeek    = po?.startWeek || null;
-    const maxRegWeek     = playoffWeek ? playoffWeek - 1 : 17;
-
-    let latestWeek = 1;
-    Object.values(standingsCache).forEach(lc => {
-      if (String(lc.year) !== String(year)) return;
-      (lc.teams || []).forEach(tm => {
-        const played = (tm.wins || 0) + (tm.losses || 0) + (tm.ties || 0);
-        if (played > latestWeek) latestWeek = played;
-      });
-    });
-    latestWeek = Math.min(latestWeek, maxRegWeek);
+    const maxRegWeek     = _seasonLastWeekFor(t, year);
+    let latestWeek = Math.min(_latestSyncedWeek(t, year), maxRegWeek);
     // Always show at least weeks 1–17 so the dropdown isn't empty when standingsCache is unsynced
     const displayMaxWeek = Math.max(maxRegWeek, 17);
     if (!_weeklyMuWeek || _weeklyMuWeek > displayMaxWeek) _weeklyMuWeek = latestWeek || 1;
@@ -26155,6 +26161,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
       console.group(`[diagnoseStandingsWeeks] ${t.meta?.name || tid} — ${yr}`);
       console.log("meta.playoffStartWeek:", t.meta?.playoffStartWeek ?? "(not set)");
       console.log(`playoffs/${yr}/startWeek:`, t.playoffs?.[yr]?.startWeek ?? "(not set)");
+      console.log("Mode:", t.playoffs?.[yr]?.mode || "(none)", "· endWeek:", t.playoffs?.[yr]?.endWeek ?? "(not set)");
       console.log("Sync will use start week:", sw, sw ? `→ counts Weeks 1–${sw - 1}` : "→ no start week: uses Sleeper's own W/L (full league regular season)");
       console.log("Median wins:", !!t.meta?.medianWins, t.meta?.medianWins ? "(each week counts twice)" : "");
       const rows = [];
@@ -26162,6 +26169,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
         if (String(lc.year) !== yr) return;
         const games = Math.max(0, ...(lc.teams || []).map(tm => (tm.wins||0)+(tm.losses||0)+(tm.ties||0)));
         rows.push({ league: lc.leagueName || k, platform: lc.platform || "sleeper", maxGames: games,
+          throughWeek: lc.throughWeek ?? "(not recorded — re-sync)",
           syncedStartWeek: lc.syncedStartWeek ?? "(before fix)", status: lc.leagueStatus || "",
           lastSynced: lc.lastSynced ? new Date(lc.lastSynced).toLocaleString() : "never",
           stale: (lc.platform || "sleeper") === "sleeper" && (lc.syncedStartWeek ?? null) !== sw ? "⚠️ needs re-sync" : "" });
