@@ -9664,6 +9664,7 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
   const _byeMetricOf = (po) => (po.byes?.method === "pf") ? "pf" : "record";
   let _poStSort = { col: null, dir: "desc" }; // Playoffs → Standings header sort
   let _nflGateFetched = false;
+  let _lastGenderDiag = null; // set by the Playoffs tab render; see genderBreakdown()
   let _lastPlayoffDiag = null; // set by the Playoffs tab render; see diagnosePlayoffs() // one NFL-state fetch for the playoffs gate, never a loop
   async function _getCompletedNflWeek() {
     if (_cachedNflState && (Date.now() - _cachedNflState.fetchedAt) < 300000) {
@@ -9735,7 +9736,10 @@ document.getElementById("trn-rankby-points")?.addEventListener("click", () => _s
     // which stop at Sleeper's regular season (week 14 in a league whose
     // playoffs start week 15), so the standings froze there. Treat "week
     // after the end week" as the cutoff so the matchup-by-matchup path runs.
-    if (po.mode === "total_points") {
+    // A year with no saved mode is shown as Total Points (same default the
+    // Playoffs tab uses), so treat it the same way here.
+    const mode = po.mode || (t.meta?.playoffStartWeek ? "h2h_bracket" : "total_points");
+    if (mode === "total_points") {
       const ew = parseInt(po.endWeek, 10);
       if (ew > 0) return ew + 1;
     }
@@ -13441,7 +13445,8 @@ Good luck this season!
   let _draftPollInterval = null; // live poll during active drafts
   let _choppedPollInterval = null; // live score poll for Chopped Championship, in-progress week only
   let _choppedActiveDiv = null; // remembers the selected division across live-poll re-renders
-  let _choppedActiveSub = "divisions"; // remembers Divisions vs Championship sub-tab across live-poll re-renders
+  let _choppedActiveSub = null; // remembers Divisions vs Championship sub-tab across live-poll re-renders (null = auto-pick)
+  let _choppedOpenLineups = new Set(); // championship rows whose lineup is expanded, kept open across live re-renders
 
   // Fetch draft data directly from Sleeper — same approach as the main-page
   // draft.js (api.sleeper.app directly, never through the worker's
@@ -19325,6 +19330,27 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
         // since this function returns before those are built (see the early
         // return above).
         const _wsc = {};
+        const _wrows = {}; // leagueId|week -> raw Sleeper matchup rows (starters, players_points) for lineups
+        // Best-ball leagues: Sleeper's own `points` is a placeholder until the
+        // week is final, so score live from the optimal lineup (same as the
+        // other playoff modes).
+        const bbMap = {};
+        Object.values(t.standingsCache || {}).forEach(lc => {
+          if (String(lc.year) !== String(activeY)) return;
+          const lid = String(lc.leagueId || lc.league_id || "");
+          if (lid) bbMap[lid] = { isBestBall: !!lc.isBestBall, rosterPositions: lc.rosterPositions || [] };
+        });
+        if (Object.values(bbMap).some(v => v.isBestBall) && typeof DLRPlayers !== "undefined") {
+          await DLRPlayers.load().catch(() => {});
+        }
+        const _livePts = (m, lid) => {
+          const bbRow = _bestBallRow(m, bbMap[String(lid)]);
+          if (bbRow?._bestBall) return bbRow.points;
+          const pp = m.players_points || {};
+          const starters = (m.starters || []).filter(id => id && id !== "0");
+          if (starters.length && Object.keys(pp).length) return starters.reduce((sum, id) => sum + (Number(pp[id]) || 0), 0);
+          return m.points || 0;
+        };
         const _fetchWk = async (leagueId, week) => {
           const key = leagueId + "|" + week;
           if (_wsc[key]) return _wsc[key];
@@ -19333,10 +19359,21 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
             if (!r.ok) return {};
             const data = await r.json();
             const map = {};
-            (data||[]).forEach(m => { if (m.roster_id) map[String(m.roster_id)] = m.points || 0; });
+            (data||[]).forEach(m => { if (m.roster_id) map[String(m.roster_id)] = Math.round(_livePts(m, leagueId) * 100) / 100; });
             _wsc[key] = map;
+            _wrows[key] = data || [];
             return map;
           } catch(e) { return {}; }
+        };
+        // Lineup for one team/week, in the shape _renderLineupSide expects.
+        const _lineupFor = (tm, week) => {
+          const rows = _wrows[tm.leagueId + "|" + week];
+          if (!rows || !rows.length) return null;
+          const row = _bestBallRow(rows.find(r => String(r.roster_id) === String(tm.teamId)), bbMap[String(tm.leagueId)]);
+          if (!row || !(row.starters || []).length) return null;
+          const sp = {};
+          (row.starters || []).forEach((id, i) => { const v = Array.isArray(row.starters_points) ? row.starters_points[i] : row.starters_points?.[id]; if (v != null) sp[id] = v; });
+          return { name: _dn(tm), starters: row.starters || [], sp, pp: row.players_points || {}, players: row.players || [] };
         };
         const scoreOf = (tm, week) => {
           const v = _wsc[tm.leagueId+"|"+week]?.[String(tm.teamId)];
@@ -19518,13 +19555,23 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
           </div>${stalledNote}`;
         };
 
-        const champRows = champSorted.map(({tm, score}, i) => `
-          <div class="trn-po-group-row ${champAllIn && i===0 ? "trn-po-row--champion" : ""}">
-            <span class="trn-po-rank">${i+1}</span>
-            <span class="trn-po-team-name">${_esc(_dn(tm))} <span class="trn-po-team-sub">(${_esc(tm._division)})</span></span>
-            <span class="trn-po-pf" style="margin-left:auto">${score!=null?score.toFixed(2):"—"}</span>
-            ${champAllIn && i===0 ? `<span class="trn-po-badge trn-po-badge--champion">🏆 Champion</span>` : ""}
-          </div>`).join("");
+        const liveNflWeek = _cachedNflState ? _cachedNflState.liveWeek : null;
+        const champLive   = allDivisionsResolved && !champWeekComplete && liveNflWeek === champWeek;
+        const champAnyPts = champScored.some(s => (s.score || 0) > 0);
+        const champRows = champSorted.map(({tm, score}, i) => {
+          const key    = _teamKeyC(tm);
+          const lineup = _lineupFor(tm, champWeek);
+          const open   = lineup && _choppedOpenLineups.has(key);
+          const badge  = champAllIn && i === 0 ? `<span class="trn-po-badge trn-po-badge--champion">🏆 Champion</span>`
+            : (champLive || (!champAllIn && champAnyPts)) && i === 0 && (score || 0) > 0 ? `<span class="trn-po-badge trn-po-badge--advance">👑 Leading</span>` : "";
+          return `<tr class="${champAllIn && i===0 ? "trn-po-row--champion" : ""}${lineup ? " trn-po-row--expandable" : ""}"
+              ${lineup ? `data-chop-key="${_esc(key)}" data-team="${_esc(JSON.stringify(lineup))}" ${open ? 'data-detail-loaded=""' : ""}` : ""}>
+              <td class="trn-po-rank">${i+1}</td>
+              <td class="trn-po-team-name"><div>${_esc(_dn(tm))}</div><div class="trn-po-team-sub">${_esc(tm._division)}</div></td>
+              <td class="trn-po-num trn-po-pf"><strong>${score!=null && (score > 0 || champAllIn) ? score.toFixed(2) : "—"}</strong></td>
+              <td style="white-space:nowrap">${badge}${lineup ? `<span class="trn-po-expand-hint">${open ? "▴ Hide" : "▾ Lineup"}</span>` : ""}</td>
+            </tr>${lineup ? `<tr class="trn-po-lineup-detail${open ? "" : " hidden"}"><td colspan="4"><div class="trn-po-lineup-detail-inner"></div></td></tr>` : ""}`;
+        }).join("");
 
         const champCard = !allDivisionsResolved ? `
           <div class="trn-empty">
@@ -19534,10 +19581,14 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
               The list of who's left only means something once every division has finished eliminating through Week ${champWeek-1}.</div>
           </div>` : `
           <div class="trn-po-round-card trn-po-round-card--final" style="margin-bottom:var(--space-3)">
-            <div class="trn-po-round-header"><span>🏆 Championship — Week ${champWeek}</span></div>
-            <div class="trn-po-round-blend-note">${allSurvivors.length} team${allSurvivors.length!==1?"s":""} remaining across ${new Set(allSurvivors.map(tm=>tm._division)).size} division${new Set(allSurvivors.map(tm=>tm._division)).size!==1?"s":""} — highest score Week ${champWeek} wins it all.</div>
+            <div class="trn-po-round-header"><span>🏆 Championship — Week ${champWeek}</span>${champLive ? ` <span class="trn-po-badge trn-po-badge--advance" style="margin-left:8px">● LIVE</span>` : champAllIn ? ` <span class="trn-po-badge" style="margin-left:8px">Final</span>` : ""}</div>
+            <div class="trn-po-round-blend-note">${allSurvivors.length} team${allSurvivors.length!==1?"s":""} remaining across ${new Set(allSurvivors.map(tm=>tm._division)).size} division${new Set(allSurvivors.map(tm=>tm._division)).size!==1?"s":""} — every division competes together; highest score in Week ${champWeek} wins it all.${champLive ? " Scores refresh every 30 seconds — tap a team to see its lineup." : ""}</div>
           </div>
-          <div class="trn-po-groups-wrap">${champRows || `<div class="trn-po-empty">Week ${champWeek} hasn't started yet.</div>`}</div>`;
+          ${champRows ? `<div class="trn-po-table-wrap" style="overflow-x:auto;-webkit-overflow-scrolling:touch">
+            <table class="trn-po-table">
+              <thead><tr><th>#</th><th>Team</th><th class="trn-po-th-num">Wk ${champWeek}</th><th>Status</th></tr></thead>
+              <tbody>${champRows}</tbody>
+            </table></div>` : `<div class="trn-po-empty">Week ${champWeek} hasn't started yet.</div>`}`;
 
         const loaderEl = document.getElementById("trn-chop-loader");
         const bodyEl   = document.getElementById("trn-chop-body");
@@ -19545,10 +19596,10 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
         if (bodyEl) {
           bodyEl.style.display = "";
           bodyEl.innerHTML = `
-            <div class="trn-history-tabs" style="margin-bottom:var(--space-3);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--space-2)">
-              <div>
+            <div class="trn-chop-subtabs" style="margin-bottom:var(--space-3);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--space-2);border-bottom:1px solid var(--color-border)">
+              <div style="display:flex;gap:4px">
                 <button class="trn-history-tab trn-chop-subtab trn-history-tab--active" data-sub="divisions">Divisions</button>
-                <button class="trn-history-tab trn-chop-subtab" data-sub="championship">🏆 Championship</button>
+                <button class="trn-history-tab trn-chop-subtab" data-sub="championship">🏆 Championship${champLive ? " ● LIVE" : ""}</button>
               </div>
               ${isAdmin ? `<button class="btn-secondary btn-sm" id="trn-chop-publish-btn">📢 Publish to Public Page</button>` : ""}
             </div>
@@ -19585,15 +19636,30 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
                   }))
                 };
               });
+              // leagueId/teamId let the public page pull live Championship
+              // Week scores itself instead of showing a frozen number.
               const publicChampionship = allDivisionsResolved ? champSorted.map(({tm, score}) => ({
-                name: _dn(tm), division: tm._division, score: score ?? null
+                name: _dn(tm), division: tm._division, score: score ?? null,
+                leagueId: String(tm.leagueId || ""), teamId: String(tm.teamId || "")
               })) : null;
+              // Best-ball leagues: slots + player positions so the public page
+              // scores the optimal lineup live, same as the other modes.
+              const bbLeagues = {}, bbPos = {};
+              if (publicChampionship) {
+                publicChampionship.forEach(c => {
+                  const bb = bbMap[c.leagueId];
+                  if (bb?.isBestBall && bb.rosterPositions?.length) bbLeagues[c.leagueId] = { rosterPositions: bb.rosterPositions };
+                });
+                Object.keys(bbLeagues).forEach(lid => (_wrows[lid + "|" + champWeek] || []).forEach(row =>
+                  (row.players || []).forEach(pid => { const pos = _bbPosOf(pid); if (pos) bbPos[pid] = pos; })));
+              }
               const snapshot = {
                 startWeek, championshipWeek: champWeek,
                 allResolved: allDivisionsResolved,
                 unresolvedDivisions: unresolvedDivs,
                 divisions: publicDivisions,
                 championship: publicChampionship,
+                bbLeagues, bbPos,
                 publishedAt: Date.now()
               };
               await _tPlayoffsRef(tid, activeY).update({ chopped_public: snapshot });
@@ -19624,9 +19690,28 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
               if (champPane) champPane.style.display = sub === "championship" ? "" : "none";
             });
           });
-          if (_choppedActiveSub === "championship") {
+          // Open on the Championship once its field is set (champ week live or
+          // done), unless the viewer already picked a sub-tab this session.
+          const subToShow = _choppedActiveSub || (allDivisionsResolved && (champLive || champAllIn || champAnyPts) ? "championship" : "divisions");
+          if (subToShow === "championship") {
             bodyEl.querySelector('.trn-chop-subtab[data-sub="championship"]')?.click();
           }
+          // Lineup rows: tap to expand; remember which are open so the
+          // live refresh doesn't snap them shut.
+          const champPaneEl = document.getElementById("trn-chop-pane-championship");
+          champPaneEl?.querySelectorAll("tr[data-chop-key]").forEach(row => {
+            if (row.hasAttribute("data-detail-loaded")) {
+              row.removeAttribute("data-detail-loaded");
+              row.nextElementSibling?.classList.add("hidden");
+              _expandTrnRow(row);
+            }
+            row.addEventListener("click", () => {
+              _expandTrnRow(row).then(() => {
+                const open = !row.nextElementSibling?.classList.contains("hidden");
+                if (open) _choppedOpenLineups.add(row.dataset.chopKey); else _choppedOpenLineups.delete(row.dataset.chopKey);
+              });
+            });
+          });
 
           // Live score refresh: only worth polling while at least one
           // division has a week actually in progress (unresolvedDivs) — once
@@ -19634,7 +19719,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
           // change until next week. Stops itself the moment this view is
           // navigated away from (container no longer in the DOM), same
           // pattern as the live draft poll above.
-          if (unresolvedDivs.length) {
+          if (unresolvedDivs.length || champLive) {
             _choppedPollInterval = setInterval(() => {
               if (!document.getElementById("trn-chop-body")) {
                 clearInterval(_choppedPollInterval); _choppedPollInterval = null;
@@ -20150,6 +20235,51 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
       console.groupEnd();
     };
     console.log("[GMD Playoffs] Diagnostic ready — call diagQual('name') in console");
+
+    // ── Gender breakdown (console: DLRTournament.genderBreakdown()) ──────────
+    // Field → qualified → each round's field and who advanced, split by the
+    // gender on each team's registration. Rounds come from the locked
+    // eliminations (Points Rounds), so a round only shows "advanced" once
+    // it's final; the round in progress shows who's in it.
+    _lastGenderDiag = () => {
+      const g = tm => {
+        const v = String(tm.gender || "").trim().toLowerCase();
+        return v.startsWith("f") ? "Female" : v.startsWith("m") ? "Male" : "Unknown";
+      };
+      const count = list => {
+        const c = { Male: 0, Female: 0, Unknown: 0 };
+        list.forEach(tm => { c[g(tm)]++; });
+        return { Total: list.length, Male: c.Male, Female: c.Female, Unknown: c.Unknown,
+          "% Female": list.length ? Math.round(100 * c.Female / list.length) + "%" : "—" };
+      };
+      const rows = {};
+      rows["Field (all teams)"] = count(allTeams);
+      const quals = allTeams.filter(tm => qualSet.has(_teamKey(tm)));
+      rows["Made the playoffs"] = count(quals);
+      if (byeSet.size) rows["  …with a bye"] = count(quals.filter(tm => byeSet.has(_teamKey(tm))));
+      const names = {};
+      if (mode === "points_rounds" && (po.pointsRounds?.rounds || []).length) {
+        const rs    = po.pointsRounds.rounds;
+        const locks = po.pointsRounds.eliminations || {};
+        let alive = quals;
+        let wk = po.startWeek || 0;
+        for (let i = 0; i < rs.length; i++) {
+          const wpr   = rs[i].weeksPerRound || 1;
+          const isFin = i === rs.length - 1;
+          const label = (isFin ? "Final" : `Round ${i + 1}`) + ` (Wk ${wk}${wpr > 1 ? "–" + (wk + wpr - 1) : ""})`;
+          rows[label + " — in it"] = count(alive);
+          names[label] = alive;
+          const lock = locks[i] ?? locks[String(i)];
+          if (!lock || !Object.keys(lock).length) { rows[label + " — in progress"] = { Total: "not final yet" }; break; }
+          alive = alive.filter(tm => !_lockHas(lock, _teamKey(tm)));
+          rows[label + (isFin ? " — champion" : " — advanced")] = count(alive);
+          wk += wpr;
+        }
+      } else {
+        rows["Rounds"] = { Total: `round-by-round needs Points Rounds (this is ${mode})` };
+      }
+      return { rows, names, unknown: allTeams.filter(tm => g(tm) === "Unknown") };
+    };
 
     // Build tab list based on mode
     const _buildTabs = () => {
@@ -26151,6 +26281,22 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
     diagnoseDivisionJoin,
     diagPerf,
     rebuildTournamentIndex,
+    // Console: open a tournament's Playoffs tab, then DLRTournament.genderBreakdown()
+    // Pass true to also list the team names in each round.
+    genderBreakdown: (showNames) => {
+      if (!_lastGenderDiag) { console.log("Open the tournament's Playoffs tab first."); return; }
+      const { rows, names, unknown } = _lastGenderDiag();
+      console.group("[genderBreakdown]");
+      console.table(rows);
+      if (unknown.length) console.warn(`${unknown.length} team(s) have no gender on their registration:`, unknown.map(tm => tm.teamName));
+      if (showNames) Object.entries(names).forEach(([lbl, list]) => {
+        console.groupCollapsed(`${lbl} — ${list.length} teams`);
+        console.table(list.map(tm => ({ team: tm.teamName, gender: tm.gender || "?", league: tm.leagueName })));
+        console.groupEnd();
+      });
+      console.groupEnd();
+      return rows;
+    },
     // Console: open the tournament, then DLRTournament.diagnoseStandingsWeeks()
     diagnoseStandingsWeeks: async (year) => {
       const tid = _activeTournamentId;
@@ -26161,7 +26307,7 @@ Write a 3\u20134 paragraph weekly recap in an engaging, sports-analyst style. Hi
       console.group(`[diagnoseStandingsWeeks] ${t.meta?.name || tid} — ${yr}`);
       console.log("meta.playoffStartWeek:", t.meta?.playoffStartWeek ?? "(not set)");
       console.log(`playoffs/${yr}/startWeek:`, t.playoffs?.[yr]?.startWeek ?? "(not set)");
-      console.log("Mode:", t.playoffs?.[yr]?.mode || "(none)", "· endWeek:", t.playoffs?.[yr]?.endWeek ?? "(not set)");
+      console.log("Mode:", t.playoffs?.[yr]?.mode || "(none saved — treated as total_points)", "· endWeek:", t.playoffs?.[yr]?.endWeek ?? "(not set)");
       console.log("Sync will use start week:", sw, sw ? `→ counts Weeks 1–${sw - 1}` : "→ no start week: uses Sleeper's own W/L (full league regular season)");
       console.log("Median wins:", !!t.meta?.medianWins, t.meta?.medianWins ? "(each week counts twice)" : "");
       const rows = [];
